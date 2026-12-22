@@ -37,12 +37,12 @@ class Main:ComponentActivity(){
   val req=VpnService.prepare(this)
   if(req!=null)consent.launch(req) else startForegroundService(command(true))
  }
- override fun onCreate(b:Bundle?){
-  super.onCreate(b)
+ override fun onCreate(savedInstanceState:Bundle?){
+  super.onCreate(savedInstanceState)
   enableEdgeToEdge()
   if(Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=0)
    requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"),1)
-  setContent{App()}
+  setContent{CompositionLocalProvider(LocalArt provides remember{Art(this@Main)}){App()}}
  }
  @Composable fun App(){
   var theme by remember{mutableIntStateOf(p.getInt("theme",2))}
@@ -55,7 +55,8 @@ class Main:ComponentActivity(){
   var apk by remember{mutableStateOf<File?>(null)}
   val scope=rememberCoroutineScope()
   val data by Live.info.collectAsState()
-  val c=ink(theme)
+  val c=ink(if(page<0)2 else theme)
+  val bright=light(theme)||page<0
   fun checkUpdate(){
    if(loading)return
    loading=true;msg="Проверяем…"
@@ -71,20 +72,23 @@ class Main:ComponentActivity(){
   BackHandler(page>0){page=if(page==1)0 else 1}
   SideEffect{
    WindowCompat.getInsetsController(window,window.decorView).apply{
-    isAppearanceLightStatusBars=light(theme);isAppearanceLightNavigationBars=light(theme)
+    isAppearanceLightStatusBars=bright;isAppearanceLightNavigationBars=bright
    }
   }
-  MaterialTheme(colorScheme=if(light(theme))lightColorScheme(primary=Color(0xff006d71)) else darkColorScheme(primary=Color(0xff81e6e1))){
+  MaterialTheme(colorScheme=if(bright)
+   lightColorScheme(primary=Color(0xff005c60),onPrimary=Color.White,surface=Color(0xfff3fbff),onSurface=Color(0xff06192a),onSurfaceVariant=Color(0xff243c47))
+  else darkColorScheme(primary=Color(0xff91f6ee),onPrimary=Color(0xff002327),surface=Color(0xff101723),onSurface=Color(0xfff4faff),onSurfaceVariant=Color(0xffd0deea))){
    Box(Modifier.fillMaxSize()){
-    Backdrop(theme,Modifier.matchParentSize())
+    Box(Modifier.matchParentSize().background(if(bright)Color(0xffe6f9ff) else Color(0xff060b13)))
+    if(page<0)Backdrop(2,Modifier.matchParentSize())
     if(page<=0){
-     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal=24.dp)){
+     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal=if(page<0)24.dp else 0.dp)){
       if(page<0){
        var code by remember{mutableStateOf("")}
        Spacer(Modifier.weight(1f))
        Race("neuro-vpn",39,c)
        Spacer(Modifier.height(20.dp))
-       Surface(shape=RoundedCornerShape(24.dp),color=Color.White.copy(.91f)){
+       Surface(shape=RoundedCornerShape(24.dp),color=Color.White,contentColor=Color(0xff06192a)){
         Column(Modifier.fillMaxWidth().padding(20.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
          Text("Активация устройства",fontSize=22.sp,fontWeight=FontWeight.Bold)
          OutlinedTextField(code,{code=it.trim()},label={Text("Одноразовый код")},singleLine=true)
@@ -102,41 +106,11 @@ class Main:ComponentActivity(){
       }else{
        var timer by remember{mutableLongStateOf(0)}
        LaunchedEffect(data.start){while(true){timer=if(data.start==0L)0 else (SystemClock.elapsedRealtime()-data.start)/1000;delay(1000)}}
-       Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End,verticalAlignment=Alignment.CenterVertically){
-        if(newer)TextButton({page=1}){Text("Обновить",color=c)}
-        Text("⚙",Modifier.clickable{page=1}.padding(9.dp),color=c,fontSize=30.sp)
-       }
-       Spacer(Modifier.weight(.45f))
-       Race(data.state.label,27,c)
-       Spacer(Modifier.height(19.dp))
-       Race("%02d:%02d:%02d".format(timer/3600,timer/60%60,timer%60),22,c)
-       if(data.state==Phase.LOST)Text("Интернет заблокирован · повторяем попытку",color=c,fontWeight=FontWeight.Bold)
-       Spacer(Modifier.weight(.75f))
-       var expanded by remember{mutableStateOf(false)}
-       Column(Modifier.clickable{expanded=!expanded}){
-        Race(if(Live.up)data.down.f() else "—",if(data.down>=1000)65 else 81,c)
-        Race("Мбит/с",27,c)
-        if(Live.up)Race("↑ "+data.out.f()+"  ·  "+data.ms+" мс",16,c.copy(.83f))
-        if(expanded)Text("↓ "+(data.rx/1e6).f()+" МБ   ↑ "+(data.tx/1e6).f()+" МБ\n"+data.ip,color=c)
-       }
-       Spacer(Modifier.weight(1.2f))
-       Race("Тест при запуске",16,c)
-       Race(data.test,if(data.test.length>16)16 else 24,c)
-       Spacer(Modifier.weight(1.5f))
-       val shape=RoundedCornerShape(24.dp)
-       Row(Modifier.fillMaxWidth().clip(shape).background((if(light(theme))Color.White else Color.Black).copy(.48f))
-         .border(1.dp,Color.White.copy(.66f),shape).padding(horizontal=14.dp,vertical=18.dp),verticalAlignment=Alignment.CenterVertically){
-        Race(modes[mode],16,c,Modifier.weight(1f).clickable{page=3}.padding(vertical=10.dp))
-        val color=if(data.state==Phase.LOST)Color(0xffdb6300) else accent(theme)
-        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp){
-         Switch(Live.enabled,{flip()},Modifier.width(90.dp).scale(1.5f,1.3f).alpha(if(Live.busy).58f else 1f),
-          enabled=!Live.busy,colors=SwitchDefaults.colors(checkedTrackColor=color,checkedThumbColor=Color.White,uncheckedTrackColor=Color(0xff77919c),uncheckedThumbColor=Color.White))
-        }
-       }
-       Spacer(Modifier.height(22.dp))
+       Dashboard(theme,data,"%02d:%02d:%02d".format(timer/3600,timer/60%60,timer%60),mode,newer,
+        onSwitch={flip()},onApps={page=3},onSettings={page=1})
       }
      }
-    }else Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.surface.copy(.96f)){
+    }else Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.surface,contentColor=MaterialTheme.colorScheme.onSurface){
      Column(Modifier.safeDrawingPadding().padding(horizontal=20.dp)){
       TextButton({page=if(page==1)0 else 1}){Text("‹   Назад")}
       Text(listOf("","Настройки","Тема","Приложения")[page],fontSize=30.sp,fontWeight=FontWeight.Bold)
@@ -152,7 +126,7 @@ class Main:ComponentActivity(){
         HorizontalDivider()
         Text("neuro-vpn  "+BuildConfig.VERSION_NAME)
         Text(msg)
-        Button({checkUpdate()},enabled=!loading){Text("Проверить обновление")}
+        Button({checkUpdate()},enabled=!loading,colors=ButtonDefaults.buttonColors(disabledContainerColor=MaterialTheme.colorScheme.surfaceVariant,disabledContentColor=MaterialTheme.colorScheme.onSurfaceVariant)){Text("Проверить обновление")}
         if(newer)Button({
          loading=true;msg="Подготовка установки…"
          scope.launch{
@@ -171,7 +145,11 @@ class Main:ComponentActivity(){
          theme=i;p.edit().putInt("theme",i).apply()
         },contentAlignment=Alignment.CenterStart){
          Backdrop(i,Modifier.matchParentSize())
-         Race("%02d  ".format(i+1)+themes[i]+if(i==theme)"  ✓" else "",20,ink(i),Modifier.padding(16.dp))
+         Surface(modifier=Modifier.padding(12.dp),shape=RoundedCornerShape(14.dp),
+          color=if(light(i))Color(0xfff2fbff) else Color(0xff0a1322),contentColor=ink(i)){
+          Text("%02d  ".format(i+1)+themes[i]+if(i==theme)"   ✓" else "",fontSize=18.sp,
+           fontWeight=FontWeight.Bold,modifier=Modifier.padding(horizontal=12.dp,vertical=7.dp))
+         }
         }
        }}
        3->{

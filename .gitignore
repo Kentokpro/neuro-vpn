@@ -22,3 +22,6 @@
 !server/test_api.py
 **/.kotlin/
 **/local.properties
+
+!app/src/main/res/drawable-nodpi/*_strip.webp
+!app/src/test/java/ice/vpn/ThemeTest.kt
