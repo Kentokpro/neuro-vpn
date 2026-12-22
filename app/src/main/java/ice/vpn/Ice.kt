@@ -80,7 +80,7 @@ class Ice:VpnService(){
   nm.createNotificationChannel(NotificationChannel("vpn","Скорость",2))
   nm.createNotificationChannel(NotificationChannel("alert","Обрыв и восстановление",4))
   startForeground(1,notification())
-  if(i?.action=="OFF"||!p.getBoolean("active",false)||(i==null&&!p.getBoolean("wanted",false))){
+  if(updateRunning.get()||i?.action=="OFF"||!p.getBoolean("active",false)||(i==null&&!p.getBoolean("wanted",false))){
    p.edit().putBoolean("wanted",false).apply()
    state(Phase.STOP)
    scope.launch{session?.cancelAndJoin();stopSelf(id)}

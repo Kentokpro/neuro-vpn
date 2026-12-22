@@ -25,3 +25,4 @@
 
 !app/src/main/res/drawable-nodpi/*_strip.webp
 !app/src/test/java/ice/vpn/ThemeTest.kt
+!app/src/test/java/ice/vpn/UpdateTest.kt
