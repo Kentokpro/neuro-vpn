@@ -157,7 +157,7 @@ class Main:ComponentActivity(){
         Button({Updates.start(this@Main)},enabled=!update.busy&&!inSettings,modifier=Modifier.fillMaxWidth()){
          Text("Обновить")
         }
-        Text("Скорость измеряется через Cloudflare после подключения. Нажми на скорость на главном экране, чтобы увидеть объём трафика и внешний IP.")
+        Text("После подключения скорость измеряется через LibreSpeed (Clouvider), внешний IP определяется через Cloudflare. Внизу экрана виден последний успешный замер. Нажми на текущую скорость, чтобы увидеть время замера, объём трафика и внешний IP.")
        }
        2->LazyColumn{items(20){i->
         Box(Modifier.fillMaxWidth().padding(vertical=5.dp).height(90.dp).clip(RoundedCornerShape(16.dp)).clickable{

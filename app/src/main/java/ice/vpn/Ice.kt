@@ -3,6 +3,8 @@ package ice.vpn
 import android.app.*
 import android.content.*
 import android.net.VpnService
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.SystemClock.elapsedRealtime
 import android.appwidget.*
 import android.service.quicksettings.TileService
@@ -10,14 +12,14 @@ import android.widget.RemoteViews
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.net.URL
-import java.net.HttpURLConnection
+import kotlinx.coroutines.flow.update
 import java.util.Locale
 
 enum class Phase(val label:String){
  OFF("Отключено"), START("Подключение…"), ON("Подключено"), LOST("Нет связи"), STOP("Отключение…"), ERROR("VPN остановлен")
 }
 data class Info(val state:Phase=Phase.OFF,val start:Long=0,val rx:Long=0,val tx:Long=0,
- val down:Double=0.0,val out:Double=0.0,val ms:Long=0,val test:String="—",val ip:String="")
+ val down:Double=0.0,val out:Double=0.0,val ms:Long=0,val ip:String="")
 object Live {
  val info=MutableStateFlow(Info())
  val state get()=info.value.state
@@ -104,7 +106,8 @@ class Ice:VpnService(){
   var split=false
   var ready=false
   var fails=0
-  var first=true
+  var attempts=0
+  val measured=java.util.concurrent.atomic.AtomicBoolean(false)
   var last=0L to 0L
   var stamp=elapsedRealtime()
   while(isActive){
@@ -133,33 +136,43 @@ class Ice:VpnService(){
     val restored=Live.state==Phase.LOST
     Live.info.value=Live.info.value.copy(start=now)
     state(Phase.ON,if(restored)"Защищённое соединение восстановлено" else null)
-    if(first){
-     first=false
-     test=launch {measure()}
+    if(!measured.get() && attempts<2){
+     val retry=attempts++>0
+     test=launch {
+      if(measure(now,retry))measured.set(true)
+     }
     }
    }
    val b=t.counters()
    val sec=(now-stamp).coerceAtLeast(1)/1000.0
    val r=(b.first-last.first).coerceAtLeast(0)
    val w=(b.second-last.second).coerceAtLeast(0)
-   val old=Live.info.value
-   Live.info.value=old.copy(rx=old.rx+r,tx=old.tx+w,down=r*8/sec/1e6,out=w*8/sec/1e6,ms=now-begin)
+   Live.info.update{old->old.copy(rx=old.rx+r,tx=old.tx+w,down=r*8/sec/1e6,out=w*8/sec/1e6,ms=now-begin)}
    last=b;stamp=now
    nm.notify(1,notification())
    delay(1500)
   }
  }
- private suspend fun measure(){
-  Live.info.value=Live.info.value.copy(test="Измеряем…")
-  try{
-   val ip=URL("https://speed.cloudflare.com/cdn-cgi/trace").openConnection().apply{connectTimeout=5000;readTimeout=5000}
-   val addr=runCatching{ip.getInputStream().bufferedReader().useLines{lines->lines.firstOrNull{it.startsWith("ip=")}?.drop(3)}}.getOrNull()
-   Live.info.value=Live.info.value.copy(ip=addr?:"")
-   val down=sample(false)
-   Live.info.value=Live.info.value.copy(test="↓ "+down.f()+"   ↑ …")
-   val out=sample(true)
-   Live.info.value=Live.info.value.copy(test="↓ "+down.f()+"   ↑ "+out.f()+" Мбит/с")
-  }catch(e:Exception){Live.info.value=Live.info.value.copy(test="Тест прерван")}
+ private suspend fun measure(start:Long,retry:Boolean):Boolean{
+  fun connected()=Live.info.value.let{it.state==Phase.ON && it.start==start}
+  val cm=getSystemService(ConnectivityManager::class.java)
+  fun vpn()=cm.activeNetwork?.takeIf{cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true}
+  val network=withTimeoutOrNull(4000L){
+   var current=vpn()
+   while(current==null){delay(150);current=vpn()}
+   current
+  } ?: return false
+  val addr=runCatching{
+   val ip=network.openConnection(URL("https://speed.cloudflare.com/cdn-cgi/trace")).apply{connectTimeout=4000;readTimeout=4000}
+   ip.getInputStream().bufferedReader().useLines{lines->lines.firstOrNull{it.startsWith("ip=")}?.drop(3)}
+  }.getOrNull()
+  currentCoroutineContext().ensureActive()
+  if(!connected())return false
+  if(addr!=null)Live.info.update{if(it.start==start)it.copy(ip=addr) else it}
+  if(p.measureSpeed(::connected){upload,down->sample(network,upload,down,retry)})return true
+  if(retry)return false
+  delay(1500)
+  return connected() && p.measureSpeed(::connected){upload,down->sample(network,upload,down,true)}
  }
  override fun onRevoke(){p.edit().putBoolean("wanted",false).apply();stopSelf()}
  override fun onDestroy(){
@@ -168,24 +181,4 @@ class Ice:VpnService(){
   Widget.refresh(this)
   super.onDestroy()
  }
-}
-private suspend fun sample(upload:Boolean)=coroutineScope{
- val start=elapsedRealtime()
- val bytes=(1..3).map{async(Dispatchers.IO){
-  val size=if(upload)8_000_000 else 32_000_000
-  val c=URL("https://speed.cloudflare.com/"+if(upload)"__up" else "__down?bytes=$size").openConnection() as HttpURLConnection
-  c.connectTimeout=6000;c.readTimeout=9000;c.useCaches=false
-  val buf=ByteArray(65536)
-  var total=0L
-  try{
-   if(upload){
-    c.doOutput=true;c.setChunkedStreamingMode(65536)
-    c.outputStream.use{while(isActive&&total<size&&elapsedRealtime()-start<5500){it.write(buf);total+=buf.size}}
-    check(c.responseCode in 200..299)
-   }else c.inputStream.use{while(isActive&&elapsedRealtime()-start<6500){val n=it.read(buf);if(n<0)break;total+=n}}
-   total
-  }finally{c.disconnect()}
- }}.awaitAll().sum()
- check(bytes>0)
- bytes*0.008/(elapsedRealtime()-start).coerceAtLeast(1)
 }

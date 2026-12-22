@@ -7,18 +7,49 @@ import org.junit.runner.RunWith
 import org.robolectric.*
 import org.robolectric.annotation.*
 import java.io.File
+import kotlinx.coroutines.*
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ThemeTest {
+ private val prefs get()=RuntimeEnvironment.getApplication().p
+ @Before fun clearSpeed(){prefs.edit().remove(SPEED_KEY).commit()}
+ @Test fun savesOnlyCompleteSamples()=runBlocking{
+  Assert.assertNull(prefs.lastSpeed())
+  Assert.assertFalse(prefs.measureSpeed({true}){upload,_->if(upload)error("upload failed") else 35.0})
+  Assert.assertNull(prefs.lastSpeed())
+  Assert.assertTrue(prefs.measureSpeed({true}){upload,_->if(upload)10.0 else 35.0})
+  val old=prefs.lastSpeed()!!
+  Assert.assertEquals("↓ 35,0    ↑ 10,0 Мбит/с",old.summary())
+  Assert.assertFalse(prefs.measureSpeed({true}){_,_->error("offline")})
+  Assert.assertEquals(old,prefs.lastSpeed())
+  Assert.assertTrue(prefs.measureSpeed({true}){upload,_->if(upload)45.0 else 223.0})
+  Assert.assertEquals(223.0,prefs.lastSpeed()!!.down,0.0)
+ }
+ @Test fun invalidOrInterruptedCannotReplaceSaved()=runBlocking{
+  Assert.assertTrue(prefs.measureSpeed({true}){_,_->55.0})
+  val old=prefs.lastSpeed()
+  for(v in listOf(0.0,-1.0,Double.NaN,Double.POSITIVE_INFINITY)){
+   Assert.assertFalse(prefs.measureSpeed({true}){upload,_->if(upload)v else 52.3})
+  }
+  var up=true
+  Assert.assertFalse(prefs.measureSpeed({up}){upload,_->if(upload)up=false;60.0})
+  try{prefs.measureSpeed({true}){_,_->throw CancellationException()};Assert.fail()}catch(_:CancellationException){}
+  Assert.assertEquals(old,prefs.lastSpeed())
+ }
+ @Test fun corruptStoredValueIsInvisible(){
+  prefs.edit().putString(SPEED_KEY,"no value").commit()
+  Assert.assertNull(prefs.lastSpeed())
+ }
  @Test fun screens(){
   val art=Art(RuntimeEnvironment.getApplication())
   val errors=mutableSetOf<String>()
   val sheet=Bitmap.createBitmap(1100,1716,Bitmap.Config.ARGB_8888)
   val gallery=Canvas(sheet)
   val dir=File("build/preview").apply{mkdirs()}
-  val sample=Info(state=Phase.ON,down=24.8,out=3.2,ms=38,test="↓ 186,0   ↑ 47,0 Мбит/с")
+  val sample=Info(state=Phase.ON,down=24.8,out=3.2,ms=38)
+  val saved=SpeedResult(186.0,47.0,1L)
   for(n in themes.indices){
    val renderer=Painter(art,n)
    val bg=renderer.base()
@@ -27,7 +58,16 @@ class ThemeTest {
    var minimum=21.0
    val l=layouts[n]
    val box=RectF(l.sx-l.sw/2f,l.sy-l.sh/2f,l.sx+l.sw/2f,l.sy+l.sh/2f)
+   var summaries=0
+   val other=mutableListOf<RectF>()
+   var summary:RectF?=null
    renderer.onText={text,rect,color->
+    if(text==saved.summary()){
+     summaries++
+     summary=rect
+     Assert.assertTrue(rect.height()<=14f && rect.top>550f)
+    }else other.add(rect)
+    Assert.assertFalse(text.contains("Тест") || text.contains("Измеряем"))
     if(rect.left<0||rect.right>390||rect.top<0||rect.bottom>760||RectF.intersects(rect,box))errors+="Theme ${n+1}: $text placement $rect"
     for(y in (2*rect.top).toInt() until (2*rect.bottom).toInt() step 5)
      for(x in (2*rect.left).toInt() until (2*rect.right).toInt() step 5){
@@ -36,10 +76,15 @@ class ThemeTest {
       if(ratio<4.5)errors+="Theme ${n+1}: low contrast $text"
      }
    }
-   for(phase in Phase.entries){
-    renderer.draw(canvas,sample.copy(state=phase,down=1045.1),"100:15:03",phase.ordinal%3,if(phase==Phase.ON)1f else 0f)
-   }
    renderer.draw(canvas,sample,"00:12:34",0,1f)
+   Assert.assertEquals(0,summaries)
+   for(phase in Phase.entries){
+    other.clear()
+    renderer.draw(canvas,sample.copy(state=phase,down=1045.1),"100:15:03",phase.ordinal%3,if(phase==Phase.ON)1f else 0f,saved)
+    Assert.assertTrue("Overlapping result in theme $n",other.none{RectF.intersects(summary!!,it)})
+   }
+   Assert.assertEquals(Phase.entries.size,summaries)
+   renderer.draw(canvas,sample,"00:12:34",0,1f,saved)
    val x=n%5*220;val y=n/5*429
    gallery.drawBitmap(image,null,Rect(x,y,x+220,y+429),Paint(Paint.FILTER_BITMAP_FLAG))
    println("THEME ${n+1} minimum $minimum")

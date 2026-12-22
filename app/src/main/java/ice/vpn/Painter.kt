@@ -9,28 +9,28 @@ import kotlin.random.Random
 // Centres in a 390 x 760 safe area. The switch and the routing link share
 // one row only in Ice and Ocean. Positions also drive accessibility hit areas.
 data class Layout(val x:Int,val align:Int,val status:Int,val time:Int,
- val speed:Int,val test:Int,val sx:Int,val sy:Int,val sw:Int,val sh:Int,val apps:Int=710)
+ val speed:Int,val resultY:Int,val sx:Int,val sy:Int,val sw:Int,val sh:Int,val apps:Int=710)
 val layouts=listOf(
- Layout(25,-1,96,238,325,627,160,169,266,64),
- Layout(195,0,124,261,356,522,195,193,142,54,625),
- Layout(26,-1,90,166,260,500,304,688,112,54,688),
- Layout(195,0,91,155,248,555,195,433,206,66,672),
- Layout(195,0,216,345,427,581,195,276,258,64,682),
- Layout(29,-1,255,305,121,582,195,464,268,75),
- Layout(28,-1,261,310,122,577,195,441,280,86),
- Layout(26,-1,273,319,126,574,195,450,303,79),
- Layout(24,-1,287,333,161,582,259,59,160,66),
- Layout(25,-1,253,305,120,586,193,465,270,77),
- Layout(30,-1,227,280,389,588,318,227,90,45),
- Layout(38,-1,95,160,260,587,195,424,242,80),
- Layout(222,0,413,462,137,573,220,311,233,74),
- Layout(195,0,94,152,428,584,195,292,210,61),
- Layout(195,0,93,154,437,581,195,303,157,58),
- Layout(240,0,151,216,455,592,250,302,157,55),
- Layout(195,0,464,513,103,238,195,595,176,64,683),
- Layout(195,0,83,139,407,550,317,687,98,51,687),
- Layout(195,0,340,385,567,85,195,454,174,60),
- Layout(195,0,223,272,362,496,195,601,234,65,694)
+ Layout(25,-1,96,238,325,660,160,169,266,64),
+ Layout(195,0,124,261,356,577,195,193,142,54,625),
+ Layout(26,-1,90,166,260,610,304,688,112,54,688),
+ Layout(195,0,91,155,248,621,195,433,206,66,672),
+ Layout(195,0,216,345,427,632,195,276,258,64,682),
+ Layout(29,-1,255,305,121,617,195,464,268,75),
+ Layout(28,-1,261,310,122,617,195,441,280,86),
+ Layout(26,-1,273,319,126,617,195,450,303,79),
+ Layout(24,-1,287,333,161,617,259,59,160,66),
+ Layout(25,-1,253,305,120,617,193,465,270,77),
+ Layout(30,-1,227,280,389,658,318,227,90,45),
+ Layout(38,-1,95,160,260,658,195,424,242,80),
+ Layout(222,0,413,462,137,657,220,311,233,74),
+ Layout(195,0,94,152,428,658,195,292,210,61),
+ Layout(195,0,93,154,437,658,195,303,157,58),
+ Layout(240,0,151,216,455,658,250,302,157,55),
+ Layout(195,0,464,513,103,711,195,595,176,64,683),
+ Layout(195,0,83,139,407,610,317,687,98,51,687),
+ Layout(195,0,340,385,567,683,195,454,174,60),
+ Layout(195,0,223,272,362,656,195,601,234,65,694)
 )
 private fun hex(s:String)=Color.parseColor("#"+s)
 private val hues="81C9FF 123DFF 008D87 00ACFF 32D79D FFAC22 0074FF FF2430 833EFF FA7100 D71119 FDBDD2 000000 ADADAE FFE900 FFA53C 00346A 00E6DC FF925A 229BFF".split(' ').map(::hex)
@@ -136,7 +136,6 @@ class Painter(private val art:Art,val n:Int){
    }
    12->{
     for(i in 0..2)line(-15f,135f+i*140,84f,i*140-120f,if(i==1)black else hex("004DFF"),37f)
-    c.save();c.skew(-.19f,0f);border(round(151f,523f,470f,624f),0f,black,3f);c.restore()
    }
    13->{
     c.drawRect(0f,0f,390f,760f,grad(0f,760f,hex("25292E"),hex("040507")))
@@ -217,10 +216,10 @@ class Painter(private val art:Art,val n:Int){
   val regions=listOf(
    intArrayOf(l.status,23,if(n==10)241 else 390),
    intArrayOf(l.time,17,390),intArrayOf(l.speed,47,390),intArrayOf(l.speed+58,18,390),
-   intArrayOf(l.speed+91,15,390),intArrayOf(l.test,38,390),
+   intArrayOf(l.speed+91,15,390),intArrayOf(l.resultY,11,390),
    intArrayOf(l.apps,16,if(n==2||n==17)233 else 390))
   for((cy,r,right) in regions){
-   val darkText=light(n)||n==11&&cy>=l.test
+   val darkText=light(n)||n==11&&cy>=l.resultY
    for(y in max(0,(cy-r-17)*2)..min(1519,(cy+r+17)*2)){
     val fade=1f-((abs(y*.5f-cy)-r)/17f).coerceIn(0f,1f)
     for(x in 0 until right*2){
@@ -260,7 +259,7 @@ class Painter(private val art:Art,val n:Int){
   onText?.invoke(s,round(start,y-p.textSize*.48f,start+w,y+p.textSize*.48f),color)
   c.drawText(s,start,baseline,p)
  }
- fun draw(canvas:Canvas,info:Info,clock:String,mode:Int,position:Float){
+ fun draw(canvas:Canvas,info:Info,clock:String,mode:Int,position:Float,saved:SpeedResult?=null){
   val bg=base()
   c=canvas
   c.drawBitmap(bg,null,round(0f,0f,390f,760f),solid(white))
@@ -277,8 +276,7 @@ class Painter(private val art:Art,val n:Int){
   label(if(online)info.down.f() else "—",l.speed,if(n==12)72 else 85,if(n==12)251 else 328)
   label("Мбит/с",l.speed+58,25)
   if(online)label("↑ "+info.out.f()+"   ·   "+info.ms+" мс",l.speed+91,16)
-  label("Тест при запуске",l.test-16,17,color=lower)
-  label(if(online)info.test else "—",l.test+15,24,if(n==12)262 else 330,color=lower)
+  saved?.let{label(it.summary(),l.resultY,14,320,color=lower)}
   if(wide)label(modes[mode],l.apps,17,202,25,-1)
   else label(modes[mode],l.apps,19,color=lower)
  }

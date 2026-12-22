@@ -1,5 +1,9 @@
 package ice.vpn
 
+import android.content.SharedPreferences
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -35,6 +39,15 @@ val LocalArt=staticCompositionLocalOf<Art>{error("Artwork unavailable")}
  onSwitch:()->Unit,onApps:()->Unit,onSettings:()->Unit){
  val art=LocalArt.current
  val painter=remember(n,art){Painter(art,n)}
+ val prefs=LocalContext.current.p
+ val saved by produceState(remember(prefs){prefs.lastSpeed()},prefs){
+  val listener=SharedPreferences.OnSharedPreferenceChangeListener{store,key->
+   if(key==SPEED_KEY || key==null)value=store.lastSpeed()
+  }
+  prefs.registerOnSharedPreferenceChangeListener(listener)
+  value=prefs.lastSpeed()
+  awaitDispose{prefs.unregisterOnSharedPreferenceChangeListener(listener)}
+ }
  val l=painter.l
  val active=data.state in listOf(Phase.ON,Phase.START,Phase.LOST)
  val busy=data.state==Phase.START||data.state==Phase.STOP
@@ -49,17 +62,19 @@ val LocalArt=staticCompositionLocalOf<Art>{error("Artwork unavailable")}
    val c=drawContext.canvas.nativeCanvas
    c.save()
    c.scale(size.width/390f,size.height/760f)
-   painter.draw(c,data,clock,mode,position)
+   painter.draw(c,data,clock,mode,position,saved)
    c.restore()
   }
   Box(Modifier.offset(unitX*(l.sx-l.sw/2),unitY*(l.sy-l.sh/2))
     .size(unitX*l.sw,unitY*l.sh).semantics{
      contentDescription="VPN";stateDescription=data.state.label
     }.toggleable(active,enabled=!busy,role=Role.Switch){onSwitch()})
-  Box(Modifier.offset(0.dp,unitY*(l.apps-29)).size(if(n==2||n==17)w*.59f else w,unitY*58)
+  val half=if(n==16||n==18)24 else 29
+  Box(Modifier.offset(0.dp,unitY*(l.apps-half)).size(if(n==2||n==17)w*.59f else w,unitY*(half*2))
     .semantics{contentDescription=modes[mode]}.clickable(role=Role.Button,onClick=onApps))
   Box(Modifier.offset(0.dp,unitY*(l.speed-44)).size(w,unitY*145)
-   .semantics{contentDescription="Скорость "+data.down.f()+" Мбит/с. Тест "+data.test+". Время "+clock}
+   .semantics{contentDescription="Скорость "+data.down.f()+" Мбит/с. Время "+clock+
+    (saved?.let{". Последний замер. Приём "+it.down.f()+", отдача "+it.up.f()+" Мбит/с."}?:"")}
    .clickable(role=Role.Button){details=true})
   Box(Modifier.align(Alignment.TopEnd).padding(4.dp).size(44.dp)
     .background(if(light(n)) Color(0xE6F3FBFF) else Color(0xCC0A1525),CircleShape)
@@ -73,6 +88,10 @@ val LocalArt=staticCompositionLocalOf<Art>{error("Artwork unavailable")}
   containerColor=MaterialTheme.colorScheme.surface,
   titleContentColor=MaterialTheme.colorScheme.onSurface,
   textContentColor=MaterialTheme.colorScheme.onSurface,
-  title={Text("Данные сеанса")},text={Text("Получено  "+(data.rx/1e6).f()+" МБ\nОтправлено  "+(data.tx/1e6).f()+" МБ\nВнешний IP  "+data.ip.ifEmpty{"—"})},
+  title={Text("Данные сеанса")},text={Text("Получено  "+(data.rx/1e6).f()+" МБ\nОтправлено  "+(data.tx/1e6).f()+" МБ\nВнешний IP  "+data.ip.ifEmpty{"—"}+
+    (saved?.let{
+     val whenMeasured=SimpleDateFormat("dd.MM.yyyy, HH:mm",Locale("ru")).format(Date(it.measuredAt))
+     "\n\nПоследний замер · $whenMeasured\n"+it.summary()
+    }?:""))},
   confirmButton={TextButton({details=false}){Text("Закрыть")}})
 }
