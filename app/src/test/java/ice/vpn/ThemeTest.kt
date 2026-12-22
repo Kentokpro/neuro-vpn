@@ -15,6 +15,35 @@ import kotlinx.coroutines.*
 class ThemeTest {
  private val prefs get()=RuntimeEnvironment.getApplication().p
  @Before fun clearSpeed(){prefs.edit().remove(SPEED_KEY).commit()}
+ @Test fun removeExpiredAndLimitDiagnostics(){
+  val now=RETENTION*2
+  val rows=org.json.JSONArray()
+  fun add(t:Long){rows.put(org.json.JSONArray().put(t))}
+  add(now-RETENTION);add(now-RETENTION+1);add(now+120000)
+  Assert.assertEquals(1,pending(rows,now).length())
+  repeat(800){add(now)}
+  Assert.assertEquals(512,pending(rows,now).length())
+  Assert.assertEquals("IO",problem(java.io.IOException("sensitive information")))
+ }
+ @Test fun themesDoNotMutateRoutes(){
+  val app=RuntimeEnvironment.getApplication()
+  val original=prefs.all
+  try{
+   for(mode in 0..2){
+    prefs.edit().putInt("mode",mode).putStringSet("apps",setOf("app",app.packageName)).apply()
+    for(theme in 0..19){
+     prefs.edit().putInt("theme",theme).apply()
+     val routes=app.routes()
+     Assert.assertEquals(mode,routes.mode)
+     Assert.assertEquals(mode!=0,routes.split)
+     Assert.assertFalse(app.packageName in routes.apps)
+    }
+   }
+  }finally{
+   prefs.edit().putInt("theme",original["theme"] as? Int?:2).putInt("mode",original["mode"] as? Int?:0)
+    .remove("apps").apply()
+  }
+ }
  @Test fun savesOnlyCompleteSamples()=runBlocking{
   Assert.assertNull(prefs.lastSpeed())
   Assert.assertFalse(prefs.measureSpeed({true}){upload,_->if(upload)error("upload failed") else 35.0})

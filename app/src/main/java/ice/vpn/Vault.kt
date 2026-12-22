@@ -38,9 +38,10 @@ internal val pinned by lazy {
  val tm=TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(ks) }
  SSLContext.getInstance("TLS").apply { init(null,tm.trustManagers,null) }.socketFactory
 }
-fun api(path:String,body:JSONObject?=null,auth:String?=null):ByteArray {
+fun api(path:String,body:JSONObject?=null,auth:String?=null,network:android.net.Network?=null):ByteArray {
  val host=if(path=="ping" || Live.up) "10.77.0.1" else BuildConfig.HOST
- val c=URL("https://$host:51821/$path").openConnection() as HttpsURLConnection
+ val url=URL("https://$host:51821/$path")
+ val c=(network?.openConnection(url)?:url.openConnection()) as HttpsURLConnection
  try {
   c.sslSocketFactory=pinned
   c.instanceFollowRedirects=false

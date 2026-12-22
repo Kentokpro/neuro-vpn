@@ -32,6 +32,49 @@ def activate(key,code,auth):
         peer(key,n)
         return {"ip":f"10.77.0.{n}","server":Path("server.pub").read_text().strip()}
 
+# Separate store: no request bodies, tokens, addresses or exception messages.
+EVENTS=set("APP THEME MODE SELECTION EMPTY START STOP GUARD FULL SPLIT PROBE SPLIT_PROBE ON RESTORED REVOKED ERROR OFF SPEED".split())
+PROBLEMS=set("NONE EMPTY TIMEOUT TLS CONNECT IO PERMISSION STATE INPUT NATIVE OTHER".split())
+RETENTION=30*86400000
+
+def events_db():
+    c=sqlite3.connect("events.sqlite",timeout=3)
+    c.execute("PRAGMA secure_delete=ON")
+    c.execute("""CREATE TABLE IF NOT EXISTS events(
+        device INTEGER, stamp INTEGER, event TEXT, problem TEXT, version INTEGER,
+        sdk INTEGER, mode INTEGER, theme INTEGER,
+        PRIMARY KEY(device,stamp,event,problem,version,sdk,mode,theme)) WITHOUT ROWID""")
+    return c
+
+def prune(now):
+    with closing(events_db()) as c, c:
+        c.execute("DELETE FROM events WHERE stamp<=?",(now-RETENTION,))
+
+def housekeeping():
+    while True:
+        try: prune(int(time.time()*1000))
+        except sqlite3.Error: pass
+        time.sleep(60)
+
+def receive(auth,body):
+    with closing(db()) as c:
+        row=c.execute("SELECT id FROM devices WHERE auth=? AND disabled=0 AND pub IS NOT NULL",(digest(auth),)).fetchone()
+    if not row or type(body)!=dict or set(body)!={"events"}: raise ValueError()
+    items=body["events"]
+    if type(items)!=list or not 1<=len(items)<=32: raise ValueError()
+    now=int(time.time()*1000)
+    batch=[]
+    for item in items:
+        if type(item)!=list or len(item)!=7: raise ValueError()
+        stamp,event,problem,version,sdk,mode,theme=item
+        if not all(type(v)==int for v in (stamp,version,sdk,mode,theme)): raise ValueError()
+        if event not in EVENTS or problem not in PROBLEMS: raise ValueError()
+        if not (1<=version<=100000 and 29<=sdk<=100 and 0<=mode<=2 and 0<=theme<=19): raise ValueError()
+        if stamp<=now-RETENTION or stamp>now+60000: continue
+        batch.append((row[0],min(now,stamp),event,problem,version,sdk,mode,theme))
+    with closing(events_db()) as c, c:
+        c.executemany("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?,?)",batch)
+
 class API(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
     def output(self,data,status=200,typ="application/json"):
@@ -43,6 +86,11 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def do_POST(self):
         try:
+            if self.path=="/events":
+                size=int(self.headers["Content-Length"])
+                if not 0<size<=4096: raise ValueError()
+                receive(self.headers.get("Authorization",""),json.loads(self.rfile.read(size)))
+                return self.output(b"ok",typ="text/plain")
             if self.path!="/activate": raise ValueError()
             size=int(self.headers["Content-Length"])
             if not 0<size<1024: raise ValueError()
@@ -122,6 +170,7 @@ class Server(ThreadingHTTPServer):
 
 if __name__=="__main__":
     setup()
+    threading.Thread(target=housekeeping,daemon=True).start()
     tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain("cert.pem","tls.key")
     Server(("0.0.0.0",51821),API).serve_forever()

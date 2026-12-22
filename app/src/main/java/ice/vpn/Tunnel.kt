@@ -7,7 +7,7 @@ import com.wireguard.config.Config
 
 // Keep the previous interface alive until Android accepts its replacement.
 // Use the pinned WireGuard Android AAR's native bridge (release shrinking is off).
-class Tunnel(private val service:VpnService) {
+internal class Tunnel(private val service:VpnService,private val routes:Routes) {
  private var handle=-1
  private var guard:ParcelFileDescriptor?=null
  private val keys=service.device()
@@ -30,25 +30,31 @@ class Tunnel(private val service:VpnService) {
  private fun builder(split:Boolean):VpnService.Builder {
   val b=service.Builder().setSession("neuro-vpn").setMtu(1280).addAddress(ip,32)
     .addRoute("0.0.0.0",0).addRoute("::",0).addDnsServer("1.1.1.1").addDnsServer("1.0.0.1").setBlocking(true)
-  val selected=service.p.getStringSet("apps",emptySet()).orEmpty()-service.packageName
-  if(split)when(service.p.getInt("mode",0)){
-   1->{b.addAllowedApplication(service.packageName); selected.forEach{runCatching{b.addAllowedApplication(it)}}}
-   2->selected.forEach{runCatching{b.addDisallowedApplication(it)}}
+  if(split){
+   var applied=0
+   if(routes.mode==1)b.addAllowedApplication(service.packageName)
+   for(pkg in routes.apps){
+    try{
+     if(routes.mode==1)b.addAllowedApplication(pkg) else b.addDisallowedApplication(pkg)
+     applied++
+    }catch(_:android.content.pm.PackageManager.NameNotFoundException){continue}
+   }
+   routes.validate(applied)
   }
   return b
  }
  fun block(){
   val fd=checkNotNull(builder(false).establish())
-  close()
-  guard=fd
+  try{close()}finally{guard=fd}
  }
  fun open(split:Boolean) {
   GoBackend(service)
   val fd=checkNotNull(builder(split).establish())
-  val backup=ParcelFileDescriptor.dup(fd.fileDescriptor)
-  close()
-  guard=backup
-  handle=native("wgTurnOn","neuro",fd.detachFd(),config) as Int
+  fd.use{
+   val backup=ParcelFileDescriptor.dup(fd.fileDescriptor)
+   try{close()}finally{guard=backup}
+   handle=native("wgTurnOn","neuro",fd.detachFd(),config) as Int
+  }
   check(handle>=0)
   check(service.protect(native("wgGetSocketV4",handle) as Int))
   val v6=native("wgGetSocketV6",handle) as Int
@@ -60,9 +66,10 @@ class Tunnel(private val service:VpnService) {
   return value("rx_bytes") to value("tx_bytes")
  }
  fun close(){
-  if(handle>=0)native("wgTurnOff",handle)
+  val old=handle
   handle=-1
-  guard?.close()
+  val fd=guard
   guard=null
+  try{if(old>=0)native("wgTurnOff",old)}finally{fd?.close()}
  }
 }

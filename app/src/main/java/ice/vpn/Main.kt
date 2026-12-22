@@ -38,12 +38,18 @@ class Main:ComponentActivity(){
  private fun flip(){
   if(Live.busy||updateRunning.get())return
   if(Live.enabled){startService(command(false));return}
+  try{routes().validate()}catch(e:EmptySelection){
+   record(Event.EMPTY)
+   android.widget.Toast.makeText(this,"Выбери хотя бы одно приложение в настройках трафика",android.widget.Toast.LENGTH_LONG).show()
+   return
+  }
   val req=VpnService.prepare(this)
   if(req!=null)consent.launch(req) else startForegroundService(command(true))
  }
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState)
   enableEdgeToEdge()
+  if(p.getBoolean("active",false))record(Event.APP)
   if(Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=0)
    requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"),1)
   setContent{CompositionLocalProvider(LocalArt provides remember{Art(this@Main)}){App()}}
@@ -157,11 +163,12 @@ class Main:ComponentActivity(){
         Button({Updates.start(this@Main)},enabled=!update.busy&&!inSettings,modifier=Modifier.fillMaxWidth()){
          Text("Обновить")
         }
+        Text("Технические события VPN отправляются на твой сервер и удаляются через 30 дней. Адреса, запросы и названия приложений не записываются.")
         Text("После подключения скорость измеряется через LibreSpeed (Clouvider), внешний IP определяется через Cloudflare. Внизу экрана виден последний успешный замер. Нажми на текущую скорость, чтобы увидеть время замера, объём трафика и внешний IP.")
        }
        2->LazyColumn{items(20){i->
         Box(Modifier.fillMaxWidth().padding(vertical=5.dp).height(90.dp).clip(RoundedCornerShape(16.dp)).clickable{
-         theme=i;p.edit().putInt("theme",i).apply()
+         theme=i;p.edit().putInt("theme",i).apply();record(Event.THEME)
         },contentAlignment=Alignment.CenterStart){
          Backdrop(i,Modifier.matchParentSize())
          Surface(modifier=Modifier.padding(12.dp),shape=RoundedCornerShape(14.dp),
@@ -177,16 +184,23 @@ class Main:ComponentActivity(){
          value=withContext(Dispatchers.IO){packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0)
           .filter{it.activityInfo.packageName!=packageName}.map{it.activityInfo.packageName to it.loadLabel(packageManager).toString()}.distinctBy{it.first}.sortedBy{it.second}}
         }
-        if(Live.enabled)Text("Для изменения списка выключи VPN.")
+        val editable=data.state.canEdit && !update.busy
+        if(!editable)Text("Изменить маршрутизацию можно после отключения VPN и завершения обновления.")
+        if(mode==1 && selected.isEmpty())Text("Выбери хотя бы одно приложение для подключения.")
         modes.forEachIndexed{i,title->Row(verticalAlignment=Alignment.CenterVertically){
-         RadioButton(mode==i,{mode=i;p.edit().putInt("mode",i).apply()},enabled=!Live.enabled);Text(title)
+         RadioButton(mode==i,{
+          if(Live.state.canEdit && !updateRunning.get()){
+           mode=i;p.edit().putInt("mode",i).apply();record(Event.MODE)
+          }
+         },enabled=editable);Text(title)
         }}
         if(mode!=0)LazyColumn{items(apps){(pkg,title)->
          Row(verticalAlignment=Alignment.CenterVertically){
           Checkbox(pkg in selected,{yes->
+           if(!Live.state.canEdit || updateRunning.get())return@Checkbox
            selected=if(yes)selected+pkg else selected-pkg
-           p.edit().putStringSet("apps",selected).apply()
-          },enabled=!Live.enabled)
+           p.edit().putStringSet("apps",selected).apply();record(Event.SELECTION)
+          },enabled=editable)
           Column{Text(title);Text(pkg,fontSize=11.sp)}
          }
         }}

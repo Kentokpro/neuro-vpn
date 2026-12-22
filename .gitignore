@@ -26,3 +26,15 @@
 !app/src/main/res/drawable-nodpi/*_strip.webp
 !app/src/test/java/ice/vpn/ThemeTest.kt
 !app/src/test/java/ice/vpn/UpdateTest.kt
+!app/src/test/java/ice/vpn/SessionTest.kt
+!server/test_events.py
+**/logs/
+**/diagnostics/
+**/*.log*
+**/*.jsonl*
+**/*.sqlite*
+**/*.db*
+**/*.trace
+**/*.dump
+**/*.bugreport
+**/logcat*
