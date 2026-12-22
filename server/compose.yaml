@@ -1,0 +1,21 @@
+services:
+  ice:
+    build: .
+    restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - ${ICE_STATE:?}:/data
+    ports:
+      - "${ICE_HOST:?}:51820:51820/udp"
+      - "${ICE_HOST:?}:51821:51821/tcp"
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    mem_limit: 192m
+    pids_limit: 80
+    logging:
+      options:
+        max-size: "2m"
+        max-file: "2"

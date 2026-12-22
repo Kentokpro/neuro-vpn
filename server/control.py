@@ -1,0 +1,97 @@
+import base64, hashlib, json, os, secrets, sqlite3, ssl, subprocess, threading, time
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import closing
+
+def digest(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+def db():
+    return sqlite3.connect("devices.sqlite", timeout=10)
+
+def peer(key, n):
+    subprocess.run(["wg","set","wg0","peer",key,"allowed-ips",f"10.77.0.{n}/32"],check=True)
+
+def setup():
+    with closing(db()) as c, c:
+        c.execute("CREATE TABLE IF NOT EXISTS devices(id INTEGER PRIMARY KEY, code TEXT UNIQUE, pub TEXT UNIQUE, disabled INT DEFAULT 0)")
+        if "auth" not in [r[1] for r in c.execute("PRAGMA table_info(devices)")]:
+            c.execute("ALTER TABLE devices ADD COLUMN auth TEXT")
+        for n,k in c.execute("SELECT id,pub FROM devices WHERE pub IS NOT NULL AND disabled=0"):
+            peer(k,n)
+
+def activate(key,code,auth):
+    if len(auth)!=43 or auth==code: raise ValueError()
+    if len(base64.b64decode(key,validate=True))!=32 or len(code)!=43: raise ValueError()
+    with closing(db()) as c, c:
+        c.execute("BEGIN IMMEDIATE")
+        row=c.execute("SELECT id,pub,auth FROM devices WHERE code=? AND disabled=0",(digest(code),)).fetchone()
+        if not row or (row[1] and (row[1]!=key or row[2]!=digest(auth))): raise ValueError()
+        n=row[0]
+        c.execute("UPDATE devices SET pub=?,auth=? WHERE id=?",(key,digest(auth),n))
+        peer(key,n)
+        return {"ip":f"10.77.0.{n}","server":Path("server.pub").read_text().strip()}
+
+class API(BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def output(self,data,status=200,typ="application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type",typ)
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Content-Length",str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_POST(self):
+        try:
+            if self.path!="/activate": raise ValueError()
+            size=int(self.headers["Content-Length"])
+            if not 0<size<1024: raise ValueError()
+            a=json.loads(self.rfile.read(size))
+            data=activate(a["pub"],a["code"],a["auth"])
+            self.output(json.dumps(data).encode())
+        except Exception:
+            time.sleep(.45)
+            self.output(b"{}",403)
+    def do_GET(self):
+        if self.path=="/ping": return self.output(b"ok")
+        if self.path.startswith("/first/"):
+            token=self.path[7:]
+            if len(token)==43:
+                try:
+                    ticket=Path("download-"+digest(token))
+                    if time.time()-ticket.stat().st_mtime<86400:
+                        ticket.unlink()
+                        return self.apk()
+                except FileNotFoundError: pass
+        auth=digest(self.headers.get("Authorization",""))
+        with closing(db()) as c:
+            ok=c.execute("SELECT 1 FROM devices WHERE auth=? AND disabled=0 AND pub IS NOT NULL",(auth,)).fetchone()
+        if ok and self.path=="/version": return self.output(Path("version").read_bytes())
+        if ok and self.path=="/release": return self.apk()
+        self.output(b"{}",403)
+    def apk(self):
+        self.output(Path("IceVPN.apk").read_bytes(),200,"application/vnd.android.package-archive")
+
+class Server(ThreadingHTTPServer):
+    slots=threading.BoundedSemaphore(16)
+    def process_request(self,s,addr):
+        if not self.slots.acquire(False): return self.shutdown_request(s)
+        try:
+            s.settimeout(8)
+            super().process_request(s,addr)
+        except Exception:
+            self.slots.release()
+            raise
+    def process_request_thread(self,s,addr):
+        try:
+            with tls.wrap_socket(s,server_side=True) as conn: self.finish_request(conn,addr)
+        except Exception: pass
+        finally:
+            self.shutdown_request(s)
+            self.slots.release()
+
+if __name__=="__main__":
+    setup()
+    tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain("cert.pem","tls.key")
+    Server(("0.0.0.0",51821),API).serve_forever()

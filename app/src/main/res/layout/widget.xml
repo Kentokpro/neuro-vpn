@@ -1,0 +1,1 @@
+<TextView xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/status" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:padding="10dp" android:background="#D3F9FF" android:textColor="#081C3E" android:textStyle="bold|italic" android:text="neuro-vpn"/>
