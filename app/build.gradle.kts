@@ -10,8 +10,8 @@ android {
   applicationId="app.neurovpn.client"
   minSdk=29
   targetSdk=35
-  versionCode=4
-  versionName="1.1.2"
+  versionCode=5
+  versionName="1.1.3"
   buildConfigField("String","HOST","\""+requireNotNull(System.getenv("ICE_HOST"))+"\"")
   buildConfigField("String","CERT","\""+requireNotNull(System.getenv("ICE_CERT"))+"\"")
  }

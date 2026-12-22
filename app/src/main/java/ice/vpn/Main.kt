@@ -24,7 +24,8 @@ import kotlinx.coroutines.*
 import android.provider.Settings
 import android.net.Uri
 import androidx.compose.runtime.saveable.rememberSaveable
-import java.io.IOException
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 
 val racing=FontFamily(Font(R.font.russo))
 val modes=listOf("Все приложения","Только выбранные","Кроме выбранных")
@@ -54,80 +55,45 @@ class Main:ComponentActivity(){
   var auto by remember{mutableStateOf(p.getBoolean("auto",false))}
   var msg by remember{mutableStateOf("")}
   var loading by remember{mutableStateOf(false)}
-  var newer by remember{mutableStateOf(false)}
-  var progress by remember{mutableIntStateOf(-1)}
-  var waiting by rememberSaveable{mutableStateOf(false)}
-  var failedCheck by remember{mutableStateOf(false)}
   val scope=rememberCoroutineScope()
   val data by Live.info.collectAsState()
   val c=ink(if(page<0)2 else theme)
   val bright=light(theme)||page<0
-  fun checkUpdate(){
-   if(loading)return
-   loading=true;msg="Проверяем…"
-   scope.launch{
-    try{
-     newer=withContext(Dispatchers.IO){version()>BuildConfig.VERSION_CODE}
-     failedCheck=false
-     msg=if(newer)"Доступно обновление" else "Установлена последняя версия"
-    }catch(e:Exception){failedCheck=true;msg="Не удалось проверить обновления"}
-    loading=false
+  val update by Updates.state.collectAsState()
+  val lifecycleState by lifecycle.currentStateFlow.collectAsState()
+  var inSettings by rememberSaveable{mutableStateOf(false)}
+  fun returned(){
+   if(inSettings){
+    inSettings=false
+    Updates.permissionReturned(this@Main)
    }
   }
-  val install=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){
-   msg="Если установка не завершилась, нажми «Обновить» ещё раз."
+  val permission=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){returned()}
+  val installer=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){
+   Updates.confirmationReturned()
   }
-  suspend fun runUpdate(){
-   if(loading || !updateRunning.compareAndSet(false,true))return
-   loading=true
+  DisposableEffect(lifecycle){
+   val observer=LifecycleEventObserver{_,event->if(event==Lifecycle.Event.ON_RESUME)returned()}
+   lifecycle.addObserver(observer)
+   onDispose{lifecycle.removeObserver(observer)}
+  }
+  LaunchedEffect(page>=0){if(page>=0&&!inSettings)Updates.preview(this@Main)}
+  LaunchedEffect(lifecycleState,update.permission,update.confirmation){
+   if(lifecycleState!=Lifecycle.State.RESUMED)return@LaunchedEffect
    try{
-    msg=if(Live.enabled)"Отключаем VPN…" else "Проверяем сеть…"
-    stopForUpdate()
-    msg="Проверяем доступную версию…"
-    val expected=withContext(Dispatchers.IO){version()}
-    newer=expected>BuildConfig.VERSION_CODE
-    failedCheck=false
-    if(!newer){msg="Установлена последняя версия";return}
-    val file=downloadUpdate(expected){status,pct->msg=status;progress=pct}
-    currentCoroutineContext().ensureActive()
-    if(!packageManager.canRequestPackageInstalls()){
-     msg="Установка из neuro-vpn не разрешена. Нажми «Обновить» и разреши установку."
-     return
-    }
-    msg="Подтверди установку в окне Android."
-    install.launch(installIntent(file))
-   }catch(e:CancellationException){throw e}
-   catch(e:UpdateProblem){msg=e.message.orEmpty()}
-   catch(e:ActivityNotFoundException){msg="Не найден системный установщик Android."}
-   catch(e:SecurityException){msg="Android запретил установку. Проверь разрешение для neuro-vpn."}
-   catch(e:IOException){msg="Не удалось получить обновление. Проверь подключение и повтори попытку."}
-   catch(e:Exception){msg="Не удалось открыть обновление. Повтори попытку."}
-   finally{loading=false;progress=-1;updateRunning.set(false)}
-  }
-  val permission=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){
-   waiting=false
-   if(packageManager.canRequestPackageInstalls())scope.launch{runUpdate()}
-   else msg="Android не разрешил установку из neuro-vpn. Можно повторить попытку."
-  }
-  fun update(){
-   if(loading||waiting)return
-   if(packageManager.canRequestPackageInstalls()){scope.launch{runUpdate()};return}
-   scope.launch{
-    if(!updateRunning.compareAndSet(false,true))return@launch
-    loading=true
-    try{
-     if(Live.enabled)msg="Отключаем VPN…"
-     stopForUpdate()
-     waiting=true
-     msg="Разреши установку из neuro-vpn и вернись в приложение."
+    if(update.permission && !inSettings){
+     Updates.permissionOpened()
+     inSettings=true
      permission.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:$packageName")))
-    }catch(e:CancellationException){throw e}
-    catch(e:UpdateProblem){msg=e.message.orEmpty()}
-    catch(e:Exception){waiting=false;msg="Проверь доступ к интернету и разрешение на установку из neuro-vpn."}
-    finally{loading=false;updateRunning.set(false)}
+    }else update.confirmation?.let{intent->
+     Updates.confirmationOpened()
+     installer.launch(intent)
+    }
+   }catch(e:Exception){
+    inSettings=false
+    Updates.finish("Android не открыл системное окно. Проверь разрешение на установку для neuro-vpn.")
    }
   }
-  LaunchedEffect(page>=0){if(page>=0&&!waiting&&!loading)checkUpdate()}
   BackHandler(page>0){page=if(page==1)0 else 1}
   SideEffect{
    WindowCompat.getInsetsController(window,window.decorView).apply{
@@ -165,7 +131,7 @@ class Main:ComponentActivity(){
       }else{
        var timer by remember{mutableLongStateOf(0)}
        LaunchedEffect(data.start){while(true){timer=if(data.start==0L)0 else (SystemClock.elapsedRealtime()-data.start)/1000;delay(1000)}}
-       Dashboard(theme,data,"%02d:%02d:%02d".format(timer/3600,timer/60%60,timer%60),mode,newer,
+       Dashboard(theme,data,"%02d:%02d:%02d".format(timer/3600,timer/60%60,timer%60),mode,update.available,
         onSwitch={flip()},onApps={page=3},onSettings={page=1})
       }
      }
@@ -184,14 +150,12 @@ class Main:ComponentActivity(){
         }
         HorizontalDivider()
         Text("neuro-vpn  "+BuildConfig.VERSION_NAME)
-        Text(msg)
-        Button({checkUpdate()},enabled=!loading,colors=ButtonDefaults.buttonColors(disabledContainerColor=MaterialTheme.colorScheme.surfaceVariant,disabledContentColor=MaterialTheme.colorScheme.onSurfaceVariant)){Text("Проверить обновление")}
-        if(progress>=0)LinearProgressIndicator(progress={progress/100f},modifier=Modifier.fillMaxWidth())
-        if(newer||failedCheck){
-         if(Live.enabled)Text("При обновлении VPN отключится. До повторного включения приложения будут выходить в интернет напрямую.")
-         Button({update()},enabled=!loading&&!waiting){
-          Text(if(Live.enabled)"Отключить VPN и обновить" else "Обновить")
-         }
+        if(update.text.isNotBlank())Text(update.text)
+        if(update.progress>=0)LinearProgressIndicator(progress={update.progress/100f},modifier=Modifier.fillMaxWidth())
+        else if(update.busy)LinearProgressIndicator(modifier=Modifier.fillMaxWidth())
+        if(Live.enabled)Text("При нажатии VPN отключится. До повторного включения трафик пойдёт напрямую.")
+        Button({Updates.start(this@Main)},enabled=!update.busy&&!inSettings,modifier=Modifier.fillMaxWidth()){
+         Text("Обновить")
         }
         Text("Скорость измеряется через Cloudflare после подключения. Нажми на скорость на главном экране, чтобы увидеть объём трафика и внешний IP.")
        }

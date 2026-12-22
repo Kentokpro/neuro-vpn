@@ -70,7 +70,37 @@ class API(BaseHTTPRequestHandler):
         if ok and self.path=="/release": return self.apk()
         self.output(b"{}",403)
     def apk(self):
-        self.output(Path("IceVPN.apk").read_bytes(),200,"application/vnd.android.package-archive")
+        # A mobile connection can stall for longer than the request timeout.
+        # Keep the opened release consistent across an atomic replacement.
+        with Path("IceVPN.apk").open("rb") as f:
+            size=os.fstat(f.fileno()).st_size
+            tag='"'+hashlib.file_digest(f,"sha256").hexdigest()+'"'
+            offset=0
+            requested=self.headers.get("Range","")
+            if requested.startswith("bytes=") and requested.endswith("-") and self.headers.get("If-Range")==tag:
+                start=requested[6:-1]
+                if start.isascii() and start.isdecimal() and len(start)<=12:
+                    offset=int(start)
+                    if offset>=size:
+                        self.send_response(416)
+                        self.send_header("Content-Range",f"bytes */{size}")
+                        self.send_header("Content-Length","0")
+                        self.end_headers()
+                        return
+            f.seek(offset)
+            self.connection.settimeout(60)
+            self.send_response(206 if offset else 200)
+            self.send_header("Content-Type","application/vnd.android.package-archive")
+            self.send_header("Cache-Control","private, no-store")
+            self.send_header("Content-Length",str(size-offset))
+            self.send_header("Accept-Ranges","bytes")
+            self.send_header("ETag",tag)
+            if offset: self.send_header("Content-Range",f"bytes {offset}-{size-1}/{size}")
+            self.end_headers()
+            deadline=time.monotonic()+600
+            while chunk:=f.read(65536):
+                if time.monotonic()>deadline: break
+                self.wfile.write(chunk)
 
 class Server(ThreadingHTTPServer):
     slots=threading.BoundedSemaphore(16)
