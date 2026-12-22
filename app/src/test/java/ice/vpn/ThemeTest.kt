@@ -42,11 +42,30 @@ class ThemeTest {
   prefs.edit().putString(SPEED_KEY,"no value").commit()
   Assert.assertNull(prefs.lastSpeed())
  }
+ @Test fun allSwitchesAreReachable(){
+  Assert.assertEquals(themes.size,layouts.size)
+  for((n,l) in layouts.withIndex()){
+   val key=themes[n]
+   val box=RectF(l.sx-l.sw/2f,l.sy-l.sh/2f,l.sx+l.sw/2f,l.sy+l.sh/2f)
+   Assert.assertTrue(key,box.top>=380f && box.bottom<=740f && box.left>=0 && box.right<=390)
+   val half=if(n==16||n==18)24f else 29f
+   val apps=RectF(0f,l.apps-half,if(n==2||n==17)390f*.59f else 390f,l.apps+half)
+   val speed=RectF(0f,l.speed-44f,390f,l.speed+101f)
+   Assert.assertFalse(key,RectF.intersects(box,apps) || RectF.intersects(box,speed))
+   if(n in listOf(0,1,4,8,10,12,13,14,15)){
+    Assert.assertTrue(key,box.contains(195f,l.sy.toFloat()))
+    Assert.assertTrue(key,l.sh>=54 && l.sy in 450..590)
+   }
+  }
+ }
  @Test fun screens(){
   val art=Art(RuntimeEnvironment.getApplication())
   val errors=mutableSetOf<String>()
   val sheet=Bitmap.createBitmap(1100,1716,Bitmap.Config.ARGB_8888)
   val gallery=Canvas(sheet)
+  val changed=listOf(0,1,4,8,10,12,13,14,15)
+  val reach=Bitmap.createBitmap(1170,2280,Bitmap.Config.ARGB_8888)
+  val examples=Canvas(reach)
   val dir=File("build/preview").apply{mkdirs()}
   val sample=Info(state=Phase.ON,down=24.8,out=3.2,ms=38)
   val saved=SpeedResult(186.0,47.0,1L)
@@ -87,10 +106,16 @@ class ThemeTest {
    renderer.draw(canvas,sample,"00:12:34",0,1f,saved)
    val x=n%5*220;val y=n/5*429
    gallery.drawBitmap(image,null,Rect(x,y,x+220,y+429),Paint(Paint.FILTER_BITMAP_FLAG))
+   val k=changed.indexOf(n)
+   if(k>=0){
+    val left=k%3*390;val top=k/3*760
+    examples.drawBitmap(image,null,Rect(left,top,left+390,top+760),Paint(Paint.FILTER_BITMAP_FLAG))
+   }
    println("THEME ${n+1} minimum $minimum")
    image.recycle()
    bg.recycle()
   }
+  File(dir,"reach.jpg").outputStream().use{reach.compress(Bitmap.CompressFormat.JPEG,93,it)}
   File(dir,"review.jpg").outputStream().use{sheet.compress(Bitmap.CompressFormat.JPEG,86,it)}
   Assert.assertTrue(errors.joinToString("\n"),errors.isEmpty())
  }
