@@ -1,7 +1,7 @@
 """Run from the private build directory while the staging server is live."""
 import os,subprocess,ssl,urllib.request as u,secrets,json,hashlib
 from pathlib import Path
-api="https://"+os.environ["ICE_HOST"]+":51821/"
+api="https://"+os.environ["ICE_HOST"]+":"+os.environ["ICE_API_PORT"]+"/"
 context=ssl.create_default_context(cafile="private/state/cert.pem")
 def ctl(*args):
  return subprocess.check_output(["docker","exec","icevpn-ice-1","python3","/opt/ice/issue.py",*args]).decode().strip()

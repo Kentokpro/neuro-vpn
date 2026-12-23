@@ -168,9 +168,32 @@ class Server(ThreadingHTTPServer):
             self.shutdown_request(s)
             self.slots.release()
 
+def ports(env):
+    def number(key):
+        value=env.get(key,"")
+        if not (value.isascii() and value.isdecimal() and len(value)<=5
+                and not value.startswith("0") and 1024<=int(value)<=65535):
+            raise ValueError("Missing or invalid port configuration for "+key)
+        return int(value)
+    wg=number("ICE_WG_PORT")
+    api=number("ICE_API_PORT")
+    old=number("ICE_PREVIOUS_API_PORT") if env.get("ICE_PREVIOUS_API_PORT") else None
+    if len({wg,api,old})!=3:
+        raise ValueError("Port configuration overlaps")
+    return wg,api,old
+
 if __name__=="__main__":
+    import sys
+    _,port,previous=ports(os.environ)
+    if sys.argv[1:]==["--check-ports"]:
+        sys.exit(0)
     setup()
     threading.Thread(target=housekeeping,daemon=True).start()
     tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain("cert.pem","tls.key")
-    Server(("0.0.0.0",51821),API).serve_forever()
+    primary=Server(("0.0.0.0",port),API)
+    if previous:
+        # Keep older clients working inside WireGuard only during a rollout.
+        legacy=Server(("10.77.0.1",previous),API)
+        threading.Thread(target=legacy.serve_forever,daemon=True).start()
+    primary.serve_forever()

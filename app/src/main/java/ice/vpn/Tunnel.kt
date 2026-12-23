@@ -18,7 +18,7 @@ internal class Tunnel(private val service:VpnService,private val routes:Routes) 
  PrivateKey = ${keys.getString("key")}
  [Peer]
  PublicKey = ${keys.getString("server")}
- Endpoint = ${BuildConfig.HOST}:51820
+ Endpoint = ${BuildConfig.HOST}:${BuildConfig.WG_PORT}
  AllowedIPs = 0.0.0.0/0, ::/0
  PersistentKeepalive = 20
  """.trimIndent().byteInputStream()).toWgUserspaceString()

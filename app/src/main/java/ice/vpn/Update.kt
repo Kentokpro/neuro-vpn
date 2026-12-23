@@ -89,7 +89,7 @@ internal suspend fun Context.downloadUpdate(expected:Long,report:(String,Int)->U
   for(attempt in 1..3){
    ensureActive()
    val start=if(tag==null)0L else tmp.length()
-   val conn=URL("https://${BuildConfig.HOST}:51821/release").openConnection() as HttpsURLConnection
+   val conn=URL("https://${BuildConfig.HOST}:${BuildConfig.API_PORT}/release").openConnection() as HttpsURLConnection
    try{
     conn.sslSocketFactory=pinned
     conn.connectTimeout=12000

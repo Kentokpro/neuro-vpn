@@ -74,6 +74,18 @@ def references():
     finally:
         conn.close()
     values.update(v.encode() for v in digests)
+    # Compare against private deployment settings even when a value occurs in
+    # a message, script, comment or another allowed source file.
+    ports = private / "protected-ports.env"
+    if ports.exists():
+        lines = ports.read_bytes().splitlines()
+        for key in (b"ICE_WG_PORT", b"ICE_API_PORT"):
+            prefix = b"export " + key + b"="
+            matches = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+            if (len(matches) != 1 or not matches[0].isdigit()
+                    or not 1024 <= int(matches[0]) <= 65535):
+                raise Blocked("invalid private port reference")
+            values.add(matches[0])
     return values, digests
 
 

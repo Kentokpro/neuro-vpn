@@ -92,6 +92,16 @@ class Publication(unittest.TestCase):
         self.doc.write_text("clean")
         self.run_guard(expect=b"reference")
 
+    def test_private_ports_in_text(self):
+        ports = self.root / "protected-ports.env"
+        ports.write_text("export ICE_WG_PORT=12345\nexport ICE_API_PORT=23456\n")
+        for value in ("12345", "23456"):
+            self.doc.write_text("example endpoint " + value)
+            self.git("add", "README.md")
+            self.run_guard(expect=b"reference")
+        ports.write_text("bad configuration")
+        self.run_guard(expect=b"invalid private port reference")
+
     def test_forced_file(self):
         (self.root / "private.log").write_text("data")
         self.git("add", "-f", "private.log")

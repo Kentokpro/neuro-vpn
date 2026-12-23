@@ -4,6 +4,24 @@ from contextlib import closing
 from unittest.mock import patch
 import control as api
 
+class Ports(unittest.TestCase):
+    def test_valid(self):
+        env=dict(ICE_WG_PORT="1024",ICE_API_PORT="65535")
+        self.assertEqual(api.ports(env),(1024,65535,None))
+        env["ICE_PREVIOUS_API_PORT"]="1025"
+        self.assertEqual(api.ports(env),(1024,65535,1025))
+
+    def test_invalid_or_missing(self):
+        for name in ("ICE_WG_PORT","ICE_API_PORT","ICE_PREVIOUS_API_PORT"):
+            for value in ("0","1023","65536","-1","1.5","1234/tcp"," 1234","01234","١٢٣٤"):
+                env=dict(ICE_WG_PORT="1024",ICE_API_PORT="65535")
+                env[name]=value
+                self.assertRaises(ValueError,api.ports,env)
+        for env in ({},dict(ICE_WG_PORT="1024"),dict(ICE_API_PORT="1025"),
+                    dict(ICE_WG_PORT="1024",ICE_API_PORT="1024"),
+                    dict(ICE_WG_PORT="1024",ICE_API_PORT="1025",ICE_PREVIOUS_API_PORT="1025")):
+            self.assertRaises(ValueError,api.ports,env)
+
 class Events(unittest.TestCase):
     def setUp(self):
         work=tempfile.TemporaryDirectory()

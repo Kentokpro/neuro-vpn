@@ -40,7 +40,7 @@ internal val pinned by lazy {
 }
 fun api(path:String,body:JSONObject?=null,auth:String?=null,network:android.net.Network?=null):ByteArray {
  val host=if(path=="ping" || Live.up) "10.77.0.1" else BuildConfig.HOST
- val url=URL("https://$host:51821/$path")
+ val url=URL("https://$host:${BuildConfig.API_PORT}/$path")
  val c=(network?.openConnection(url)?:url.openConnection()) as HttpsURLConnection
  try {
   c.sslSocketFactory=pinned

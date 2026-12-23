@@ -3,6 +3,18 @@ plugins {
  id("org.jetbrains.kotlin.android") version "2.1.21"
  id("org.jetbrains.kotlin.plugin.compose") version "2.1.21"
 }
+fun requiredPort(name: String): Int {
+ val value = providers.environmentVariable(name).orNull
+ require(value != null && value.matches(Regex("[1-9][0-9]{0,4}")) && value.toInt() in 1024..65535) {
+  "Missing or invalid port configuration for $name"
+ }
+ return value.toInt()
+}
+
+val wgPort = requiredPort("ICE_WG_PORT")
+val apiPort = requiredPort("ICE_API_PORT")
+require(wgPort != apiPort) { "Select distinct VPN and API ports" }
+
 android {
  namespace="ice.vpn"
  compileSdk=35
@@ -10,8 +22,10 @@ android {
   applicationId="app.neurovpn.client"
   minSdk=29
   targetSdk=35
-  versionCode=9
-  versionName="1.1.7"
+  versionCode=10
+  versionName="1.1.8"
+  buildConfigField("int","WG_PORT",wgPort.toString())
+  buildConfigField("int","API_PORT",apiPort.toString())
   buildConfigField("String","HOST","\""+requireNotNull(System.getenv("ICE_HOST"))+"\"")
   buildConfigField("String","CERT","\""+requireNotNull(System.getenv("ICE_CERT"))+"\"")
  }
