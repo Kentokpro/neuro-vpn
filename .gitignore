@@ -38,3 +38,6 @@
 **/*.dump
 **/*.bugreport
 **/logcat*
+
+!test_audit.py
+!AGENTS.md
