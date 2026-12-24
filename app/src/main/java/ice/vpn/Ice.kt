@@ -117,6 +117,8 @@ class Ice:VpnService(){
   var stamp=elapsedRealtime()
   var latency=0L
   var stage=Event.GUARD
+  var lastRescue:Long?=null
+  val cm=getSystemService(ConnectivityManager::class.java)
   try{
    superviseLink(routes.split,block={
     withContext(Dispatchers.IO){t.block()}
@@ -128,19 +130,29 @@ class Ice:VpnService(){
    },probe={
     stage=if(stage==Event.SPLIT || stage==Event.SPLIT_PROBE)Event.SPLIT_PROBE else Event.PROBE
     val begin=elapsedRealtime()
-    val ok=scope.readAsync{
-     val cm=getSystemService(ConnectivityManager::class.java)
-     val net=cm.activeNetwork
-     net!=null && cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true &&
-      String(api("ping",network=net))=="ok"
+    val net=cm.activeNetwork
+    fun currentVpn()=net!=null && net==cm.activeNetwork &&
+     cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true
+    var rescued=false
+    val ok=net!=null && currentVpn() && probeLink(rescued={rescued=true}){
+     scope.readAsync{
+      currentVpn() && String(api("ping",network=net))=="ok"
+     }
+    } && currentVpn()
+    if(ok && rescued && (lastRescue?.let{begin-it>=60000}?:true)){
+     lastRescue=begin
+     record(Event.PROBE_RESCUED)
     }
     latency=elapsedRealtime()-begin
     ok
    },lost={_,error->
+    val measuring=test?.isActive==true
     test?.cancel()
     if(Live.state!=Phase.LOST){
      state(Phase.LOST,"Интернет заблокирован. Восстанавливаем VPN")
      record(stage,error)
+     record(pathSnapshot())
+     if(measuring)record(Event.SPEED_BUSY)
     }
    },online={
     val now=elapsedRealtime()

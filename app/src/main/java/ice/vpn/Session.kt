@@ -1,6 +1,7 @@
 package ice.vpn
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -44,6 +45,34 @@ internal class SessionGate(private val scope:CoroutineScope,private val lock:Mut
 internal suspend fun <T> CoroutineScope.readAsync(read:()->T):T{
  val pending=async(Dispatchers.IO){read()}
  return try{pending.await()}finally{pending.cancel()}
+}
+
+// Race a second pinned request only while the original is still pending.
+// A failed primary is final. No retry window during which excluded apps can
+// keep bypassing the tunnel after a detected failure.
+internal suspend fun probeLink(
+ waitMs:Long=450, rescued:()->Unit={}, checkLink:suspend ()->Boolean
+):Boolean=supervisorScope{
+ val first=async{checkLink()}
+ try{
+  val fast=withTimeoutOrNull(waitMs){first.await()}
+  if(fast!=null)return@supervisorScope fast
+  if(first.isCompleted)return@supervisorScope first.await()
+  val backup=async{
+   try{checkLink()}
+   catch(e:CancellationException){throw e}
+   catch(_:java.io.IOException){false}
+  }
+  try{
+   select<Boolean>{
+    first.onAwait{it}
+    backup.onAwait{ok->
+     if(!ok || first.isCompleted)first.await()
+     else{rescued();true}
+    }
+   }
+  }finally{backup.cancel()}
+ }finally{first.cancel()}
 }
 
 internal suspend fun superviseLink(

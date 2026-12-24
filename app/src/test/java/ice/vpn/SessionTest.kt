@@ -5,6 +5,7 @@ import kotlinx.coroutines.sync.Mutex
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
+import java.net.SocketTimeoutException
 
 class SessionTest {
  private class Done:Exception()
@@ -121,5 +122,112 @@ class SessionTest {
  }
  @Test fun editingOnlyWhenStopped() {
   for(phase in Phase.entries)assertEquals(phase==Phase.OFF || phase==Phase.ERROR,phase.canEdit)
+ }
+}
+
+class ProbeTest {
+ @Test fun fastAnswerNeedsOneRequest()=runBlocking{
+  var calls=0
+  assertTrue(probeLink{calls++;true})
+  assertEquals(1,calls)
+ }
+ @Test fun noVpnNeverFallsBack()=runBlocking{
+  var calls=0
+  assertFalse(probeLink{calls++;false})
+  assertEquals(1,calls)
+ }
+ @Test fun secondResponseSavesStalledPrimary()=runBlocking{
+  var calls=0
+  var rescued=0
+  var cancelled=false
+  val result=withTimeout(3000){
+   probeLink(10,{rescued++}){
+    if(++calls==1)try{awaitCancellation()}finally{cancelled=true}
+    true
+   }
+  }
+  assertTrue(result && cancelled)
+  assertEquals(2,calls)
+  assertEquals(1,rescued)
+ }
+ @Test fun timeoutDoesNotWaitForBackup()=runBlocking{
+  val pending=CompletableDeferred<Unit>()
+  var calls=0
+  try{
+   withTimeout(3000){
+    probeLink(10,{fail()}){
+     if(++calls==1){
+      pending.await()
+      throw SocketTimeoutException()
+     }
+     pending.complete(Unit)
+     awaitCancellation()
+    }
+   }
+   fail()
+  }catch(_:SocketTimeoutException){}
+  assertEquals(2,calls)
+ }
+ @Test fun secondaryFailureLeavesPrimaryDeadlineIntact()=runBlocking{
+  val pending=CompletableDeferred<Unit>()
+  var calls=0
+  assertTrue(withTimeout(3000){
+   probeLink(10,{fail()}){
+    if(++calls==1){pending.await();delay(30);true}
+    else{pending.complete(Unit);throw SocketTimeoutException()}
+   }
+  })
+  assertEquals(2,calls)
+ }
+ @Test fun manualStopCancelsBoth()=runBlocking{
+  var calls=0
+  var cancelled=0
+  val pending=CompletableDeferred<Unit>()
+  val job=launch{
+   probeLink(10,{fail()}){
+    if(++calls==2)pending.complete(Unit)
+    try{awaitCancellation()}finally{cancelled++}
+   }
+   fail()
+  }
+  withTimeout(3000){pending.await();job.cancelAndJoin()}
+  assertEquals(2,cancelled)
+ }
+ @Test fun snapshotReportsOnlyConnectivity() {
+  assertEquals(Event.PATH_NONE,pathHint(false,false))
+  assertEquals(Event.PATH_UNVERIFIED,pathHint(true,false))
+  assertEquals(Event.PATH_VALIDATED,pathHint(true,true))
+ }
+ private class Done:Exception()
+ @Test fun delayedPacketDoesNotRebuildTunnelButOutageBlocksFirst(){
+  for(split in listOf(false,true)){
+   val steps=mutableListOf<String>()
+   var cycle=0
+   var calls=0
+   var online=0
+   try{runBlocking{
+    withTimeout(5000){
+     superviseLink(split,{steps+="guard"},{steps+=if(it)"split" else "full"},{
+      when(cycle){
+       1->probeLink(10){if(++calls==1)awaitCancellation();true}
+       2->probeLink{throw SocketTimeoutException()}
+       else->true
+      }
+     },{partial,e->
+      assertEquals(split,partial)
+      assertTrue(e is SocketTimeoutException)
+      assertEquals("guard",steps.last())
+      steps+="lost"
+      cycle++
+     },{
+      steps+="online"
+      if(++online==3)throw Done()
+      cycle++
+     },{})
+    }
+   }}catch(_:Done){}
+   val start=if(split)listOf("guard","full","split") else listOf("guard","full")
+   assertEquals(start+listOf("online","online","guard","lost")+start.drop(1)+"online",steps)
+  }
  }
 }

@@ -1,6 +1,8 @@
 package ice.vpn
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -13,8 +15,26 @@ internal fun Context.routes()=Routes(p.getInt("mode",0),p.getStringSet("apps",em
 // Fixed fields only. Never serialize exception messages, stack traces or package names.
 internal enum class Event {
  APP, THEME, MODE, SELECTION, EMPTY, START, STOP, GUARD, FULL, SPLIT,
- PROBE, SPLIT_PROBE, ON, RESTORED, REVOKED, ERROR, OFF, SPEED
+ PROBE, SPLIT_PROBE, ON, RESTORED, REVOKED, ERROR, OFF, SPEED,
+ PATH_NONE, PATH_UNVERIFIED, PATH_VALIDATED, PATH_UNKNOWN, SPEED_BUSY, PROBE_RESCUED
 }
+
+// Snapshot only. Never bind a probe to a non-VPN network or save its identity.
+internal fun pathHint(internet:Boolean,validated:Boolean)=when{
+ validated->Event.PATH_VALIDATED
+ internet->Event.PATH_UNVERIFIED
+ else->Event.PATH_NONE
+}
+
+@Suppress("DEPRECATION")
+internal fun Context.pathSnapshot():Event=try{
+ val cm=getSystemService(ConnectivityManager::class.java)
+ val paths=cm.allNetworks.mapNotNull{cm.getNetworkCapabilities(it)}.filter{
+  it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+   it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+ }
+ pathHint(paths.isNotEmpty(),paths.any{it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)})
+}catch(_:Exception){Event.PATH_UNKNOWN}
 internal fun problem(e:Exception?)=when(e){
  null->"NONE"
  is EmptySelection->"EMPTY"

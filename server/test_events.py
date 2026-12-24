@@ -42,6 +42,12 @@ class Events(unittest.TestCase):
             c.execute("UPDATE devices SET disabled=1")
         self.assertRaises(ValueError,api.receive,"client",dict(events=[self.row]))
         self.assertEqual(self.count(),0)
+    def test_network_flags_only(self):
+        names="PATH_NONE PATH_UNVERIFIED PATH_VALIDATED PATH_UNKNOWN SPEED_BUSY PROBE_RESCUED".split()
+        batch=[[self.now,name,"NONE",11,35,1,2] for name in names]
+        api.receive("client",dict(events=batch))
+        self.assertEqual(self.count(),len(names))
+        self.assertRaises(ValueError,api.receive,"client",dict(events=[batch[0]+["network name"]]))
     def test_strict_schema(self):
         for bad in ([],[self.row]*33,[self.row+["raw"]],[[self.now,"secret",*self.row[2:]]],
                     [[*self.row[:2],"message",*self.row[3:]]],[[*self.row[:-1],20]],[[*self.row[:-1],True]]):
