@@ -38,16 +38,16 @@ internal val pinned by lazy {
  val tm=TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(ks) }
  SSLContext.getInstance("TLS").apply { init(null,tm.trustManagers,null) }.socketFactory
 }
-fun api(path:String,body:JSONObject?=null,auth:String?=null,network:android.net.Network?=null):ByteArray {
- val host=if(path=="ping" || Live.up) "10.77.0.1" else BuildConfig.HOST
+fun api(path:String,body:JSONObject?=null,auth:String?=null):ByteArray {
+ val host=if(Live.up) "10.77.0.1" else BuildConfig.HOST
  val url=URL("https://$host:${BuildConfig.API_PORT}/$path")
- val c=(network?.openConnection(url)?:url.openConnection()) as HttpsURLConnection
+ val c=url.openConnection() as HttpsURLConnection
  try {
   c.sslSocketFactory=pinned
   c.instanceFollowRedirects=false
   c.setRequestProperty("Connection","close")
-  c.connectTimeout=if(path=="ping")1500 else 7000
-  c.readTimeout=if(path=="ping")1800 else 20000
+  c.connectTimeout=7000
+  c.readTimeout=20000
   auth?.let{ c.setRequestProperty("Authorization",it) }
   body?.let{c.doOutput=true;c.outputStream.use{it.write(body.toString().toByteArray())}}
   check(c.responseCode==200)

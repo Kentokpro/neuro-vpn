@@ -33,6 +33,31 @@ val modes=listOf("Все приложения","Только выбранные"
  Text(s,mod,style=TextStyle(color=c,fontFamily=racing,fontWeight=FontWeight.Bold,
  fontSize=sz.sp,textGeometricTransform=TextGeometricTransform(1.03f,-.2f)),maxLines=1,overflow=TextOverflow.Ellipsis)
 }
+// Routes always lead back to the dashboard. Theme selection stays in settings.
+internal fun backPage(page:Int)=when(page){
+ 2->1
+ 1,3->0
+ else->page
+}
+
+@Composable private fun BackButton(page:Int,back:()->Unit){
+ val color=MaterialTheme.colorScheme.primary
+ TextButton(onClick=back,modifier=Modifier.heightIn(min=52.dp)){
+  Canvas(Modifier.size(24.dp)){
+   val w=size.width
+   val h=size.height
+   val stroke=2.3.dp.toPx()
+   val tip=androidx.compose.ui.geometry.Offset(.15f*w,.5f*h)
+   drawLine(color,tip,androidx.compose.ui.geometry.Offset(.87f*w,.5f*h),stroke,StrokeCap.Round)
+   for(y in listOf(.2f,.8f)){
+    drawLine(color,tip,androidx.compose.ui.geometry.Offset(.46f*w,y*h),stroke,StrokeCap.Round)
+   }
+  }
+  Spacer(Modifier.width(10.dp))
+  Text(if(page==3)"На главный экран" else "Назад",fontSize=17.sp,fontWeight=FontWeight.SemiBold)
+ }
+}
+
 class Main:ComponentActivity(){
  private val consent=registerForActivityResult(ActivityResultContracts.StartActivityForResult()){if(it.resultCode==RESULT_OK)startForegroundService(command(true))}
  private fun flip(){
@@ -100,7 +125,8 @@ class Main:ComponentActivity(){
     Updates.finish("Android не открыл системное окно. Проверь разрешение на установку для neuro-vpn.")
    }
   }
-  BackHandler(page>0){page=if(page==1)0 else 1}
+  val goBack:()->Unit={page=backPage(page)}
+  BackHandler(enabled=page>0,onBack=goBack)
   SideEffect{
    WindowCompat.getInsetsController(window,window.decorView).apply{
     isAppearanceLightStatusBars=bright;isAppearanceLightNavigationBars=bright
@@ -143,7 +169,7 @@ class Main:ComponentActivity(){
      }
     }else Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.surface,contentColor=MaterialTheme.colorScheme.onSurface){
      Column(Modifier.safeDrawingPadding().padding(horizontal=20.dp)){
-      TextButton({page=if(page==1)0 else 1}){Text("‹   Назад")}
+      BackButton(page,goBack)
       Text(listOf("","Настройки","Тема","Приложения")[page],fontSize=30.sp,fontWeight=FontWeight.Bold)
       Spacer(Modifier.height(16.dp))
       when(page){

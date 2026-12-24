@@ -12,6 +12,7 @@ iptables -A INPUT -i wg0 -p tcp --dport "$ICE_API_PORT" -j ACCEPT
 if [ -n "${ICE_PREVIOUS_API_PORT:-}" ]; then
  iptables -A INPUT -i wg0 -p tcp --dport "$ICE_PREVIOUS_API_PORT" -j ACCEPT
 fi
+iptables -A INPUT -i wg0 -p udp -d 10.77.0.1 --dport "$ICE_API_PORT" -j ACCEPT
 iptables -A INPUT -i wg0 -j DROP
 for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/3 "$(cat host)"; do
  iptables -A FORWARD -i wg0 -d "$net" -j DROP

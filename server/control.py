@@ -1,3 +1,4 @@
+import socket
 import base64, hashlib, json, os, secrets, sqlite3, ssl, subprocess, threading, time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -168,6 +169,29 @@ class Server(ThreadingHTTPServer):
             self.shutdown_request(s)
             self.slots.release()
 
+def health_reply(packet):
+    # Only for already authenticated WireGuard traffic. A fixed-size response
+    # never reflects arbitrary payloads, and cannot be mistaken for a request.
+    if len(packet)==20 and packet.startswith(b"NVQ1"):
+        return b"NVA1"+packet[4:]
+
+def health_loop(sock):
+    while True:
+        try:
+            packet,peer=sock.recvfrom(21)
+            response=health_reply(packet)
+            if response is not None:
+                sock.sendto(response,peer)
+        except OSError:
+            time.sleep(.05)
+
+def start_health(port):
+    # No public UDP mapping. Constrain both the interface and the address.
+    sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b"wg0")
+    sock.bind(("10.77.0.1",port))
+    threading.Thread(target=health_loop,args=(sock,),daemon=True).start()
+
 def ports(env):
     def number(key):
         value=env.get(key,"")
@@ -191,6 +215,7 @@ if __name__=="__main__":
     threading.Thread(target=housekeeping,daemon=True).start()
     tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain("cert.pem","tls.key")
+    start_health(port)
     primary=Server(("0.0.0.0",port),API)
     if previous:
         # Keep older clients working inside WireGuard only during a rollout.

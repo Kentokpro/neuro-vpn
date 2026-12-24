@@ -40,14 +40,14 @@ internal class SessionGate(private val scope:CoroutineScope,private val lock:Mut
  }
 }
 
-// Don't make closing a tunnel wait for an uninterruptible HTTPS read.
+// Closing a tunnel must not wait for an uninterruptible network read.
 // Only the caller may use the result. The detached read owns no tunnel state.
 internal suspend fun <T> CoroutineScope.readAsync(read:()->T):T{
  val pending=async(Dispatchers.IO){read()}
  return try{pending.await()}finally{pending.cancel()}
 }
 
-// Race a second pinned request only while the original is still pending.
+// Race a second tunnel-bound request only while the original is still pending.
 // A failed primary is final. No retry window during which excluded apps can
 // keep bypassing the tunnel after a detected failure.
 internal suspend fun probeLink(

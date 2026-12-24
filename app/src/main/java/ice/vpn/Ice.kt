@@ -135,8 +135,9 @@ class Ice:VpnService(){
      cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true
     var rescued=false
     val ok=net!=null && currentVpn() && probeLink(rescued={rescued=true}){
+     val attempt=currentCoroutineContext()
      scope.readAsync{
-      currentVpn() && String(api("ping",network=net))=="ok"
+      currentVpn() && tunnelCheck(net){attempt.ensureActive()}
      }
     } && currentVpn()
     if(ok && rescued && (lastRescue?.let{begin-it>=60000}?:true)){

@@ -4,6 +4,17 @@ from contextlib import closing
 from unittest.mock import patch
 import control as api
 
+class Health(unittest.TestCase):
+    def test_exact_nonce(self):
+        for _ in range(50):
+            nonce=os.urandom(16)
+            self.assertEqual(api.health_reply(b"NVQ1"+nonce),b"NVA1"+nonce)
+
+    def test_reject_reflection_and_wrong_size(self):
+        for packet in (b"",b"NVQ1",b"NVQ1"+bytes(15),b"NVQ1"+bytes(17),
+                       b"NVA1"+bytes(16),b"NVQ2"+bytes(16)):
+            self.assertIsNone(api.health_reply(packet))
+
 class Ports(unittest.TestCase):
     def test_valid(self):
         env=dict(ICE_WG_PORT="1024",ICE_API_PORT="65535")
