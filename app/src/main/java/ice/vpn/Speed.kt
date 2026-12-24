@@ -37,65 +37,89 @@ internal suspend fun SharedPreferences.measureSpeed(connected:()->Boolean,
  return true
 }
 
-// Measure actual external transfers on the VPN Network, never a direct fallback.
-// Use short, fixed-length POSTs. Some speed servers reject a single large upload.
-internal suspend fun sample(network:Network,upload:Boolean,down:Double,small:Boolean):Double=coroutineScope{
- val count=if(small)1 else 3
- val size=when{
-  upload && small->256*1024
-  upload->(down*16000).toInt().coerceIn(128*1024,512*1024)
-  small->2*1024*1024
-  else->32*1024*1024
+internal const val AUTO_SAMPLE="autoSample"
+internal fun SharedPreferences.autoSample()=getBoolean(AUTO_SAMPLE,false)
+
+// Owned by the session on Main. Never schedule a second load after a loss.
+internal class SamplePolicy(private val automatic:Boolean){
+ private var checks=0
+ private var spent=false
+ var available=false
+  private set
+ fun tick(latency:Long,restored:Boolean):Boolean{
+  available=!restored && latency<450
+  if(!available)spent=true
+  if(spent || !automatic)return false
+  if(++checks<4)return false
+  spent=true
+  return true
  }
+ fun request():Boolean{
+  if(!available)return false
+  spent=true
+  return true
+ }
+ fun suspendSampling(){available=false;spent=true}
+}
+
+// A blocking HTTP call must never delay the VPN monitor or manual stop.
+// Only one transfer is allowed across service restarts, including clean-up.
+private val transfers=kotlinx.coroutines.sync.Mutex()
+internal suspend fun <T> singleTransfer(work:suspend ()->T):T?{
+ if(!transfers.tryLock())return null
+ return try{work()}finally{transfers.unlock()}
+}
+
+internal suspend fun <T> useConnection(c:HttpURLConnection,work:()->T):T=coroutineScope{
+ val abort=launch(start=CoroutineStart.UNDISPATCHED){
+  try{awaitCancellation()}
+  finally{withContext(NonCancellable+Dispatchers.IO){runCatching{c.disconnect()}}}
+ }
+ try{ensureActive();work()}finally{abort.cancel()}
+}
+
+// One bounded request per direction, on the verified VPN network only.
+internal suspend fun sample(network:Network,upload:Boolean):Double{
+ val size=if(upload)128*1024 else 2*1024*1024
+ val path=if(upload)"empty.php" else "garbage.php?ckSize=2"
+ val c=network.openConnection(URL("https://fra.speedtest.clouvider.net/backend/$path")) as HttpURLConnection
+ val job=currentCoroutineContext()
+ c.connectTimeout=2400
+ c.readTimeout=2400
+ c.instanceFollowRedirects=false
+ c.useCaches=false
+ c.setRequestProperty("Accept-Encoding","identity")
+ val buf=ByteArray(16384)
  val start=elapsedRealtime()
- val bytes=List(count){async(Dispatchers.IO){
-  val path=if(upload)"empty.php" else "garbage.php?ckSize="+size/(1024*1024)
-  val url=URL("https://fra.speedtest.clouvider.net/backend/$path")
-  val buf=ByteArray(65536)
-  var total=0L
-  var requests=0
-  do{
-   ensureActive()
-   val c=network.openConnection(url) as HttpURLConnection
-   c.connectTimeout=6000
-   c.readTimeout=9000
-   c.instanceFollowRedirects=false
-   c.useCaches=false
-   c.setRequestProperty("Accept-Encoding","identity")
-   try{
-    if(upload){
-     c.doOutput=true
-     c.requestMethod="POST"
-     c.setRequestProperty("Content-Type","application/octet-stream")
-     c.setFixedLengthStreamingMode(size)
-     c.outputStream.use{out->
-      var remaining=size
-      while(remaining>0){
-       ensureActive()
-       val n=minOf(buf.size,remaining)
-       out.write(buf,0,n)
-       remaining-=n
-      }
-     }
-     check(c.responseCode in 200..299)
-     c.inputStream.use{check(it.read()==-1)}
-     total+=size
-    }else{
-     check(c.responseCode==200 && c.contentType?.substringBefore(';')=="application/octet-stream")
-     c.inputStream.use{input->
-      while(total<size && elapsedRealtime()-start<5500){
-       ensureActive()
-       val n=input.read(buf)
-       check(n>0)
-       total+=n
-      }
-     }
-     check(total>=buf.size)
+ val bytes=useConnection(c){
+  if(upload){
+   c.doOutput=true
+   c.requestMethod="POST"
+   c.setRequestProperty("Content-Type","application/octet-stream")
+   c.setFixedLengthStreamingMode(size)
+   c.outputStream.use{out->
+    repeat(size/buf.size){
+     job.ensureActive()
+     out.write(buf)
     }
-   }finally{c.disconnect()}
-   requests++
-  }while(upload && !small && requests<8 && elapsedRealtime()-start<2000)
-  total
- }}.awaitAll().sum()
- bytes*0.008/(elapsedRealtime()-start).coerceAtLeast(1)
+   }
+   check(c.responseCode in 200..299)
+   c.inputStream.use{check(it.read()==-1)}
+   size
+  }else{
+   check(c.responseCode==200 && c.contentType?.substringBefore(';')=="application/octet-stream")
+   var total=0
+   c.inputStream.use{input->
+    while(total<size && elapsedRealtime()-start<3000){
+     job.ensureActive()
+     val n=input.read(buf,0,minOf(buf.size,size-total))
+     check(n>0)
+     total+=n
+    }
+   }
+   check(total>=65536)
+   total
+  }
+ }
+ return bytes*0.008/(elapsedRealtime()-start).coerceAtLeast(1)
 }

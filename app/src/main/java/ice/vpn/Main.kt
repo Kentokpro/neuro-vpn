@@ -83,6 +83,7 @@ class Main:ComponentActivity(){
   var theme by remember{mutableIntStateOf(p.getInt("theme",2))}
   var page by rememberSaveable{mutableIntStateOf(if(p.getBoolean("active",false))0 else -1)}
   var mode by remember{mutableIntStateOf(p.getInt("mode",0))}
+  var sampleAuto by remember{mutableStateOf(p.autoSample())}
   var auto by remember{mutableStateOf(p.getBoolean("auto",false))}
   var msg by remember{mutableStateOf("")}
   var loading by remember{mutableStateOf(false)}
@@ -180,6 +181,11 @@ class Main:ComponentActivity(){
          Text("Подключать после перезагрузки",Modifier.weight(1f))
          Switch(auto,{auto=it;p.edit().putBoolean("auto",it).apply()})
         }
+        Row(verticalAlignment=Alignment.CenterVertically){
+         Text("Замер скорости при подключении",Modifier.weight(1f))
+         Switch(sampleAuto,{sampleAuto=it;p.edit().putBoolean(AUTO_SAMPLE,it).apply()})
+        }
+        Text("Действует со следующего подключения. Замер создаёт нагрузку на сеть. Его можно запустить вручную по нажатию на скорость.")
         HorizontalDivider()
         Text("neuro-vpn  "+BuildConfig.VERSION_NAME)
         if(update.text.isNotBlank())Text(update.text)
@@ -190,7 +196,7 @@ class Main:ComponentActivity(){
          Text("Обновить")
         }
         Text("Технические события VPN отправляются на твой сервер и удаляются через 30 дней. Адреса, запросы и названия приложений не записываются.")
-        Text("После подключения скорость измеряется через LibreSpeed (Clouvider), внешний IP определяется через Cloudflare. Внизу экрана виден последний успешный замер. Нажми на текущую скорость, чтобы увидеть время замера, объём трафика и внешний IP.")
+        Text("Для замера используется LibreSpeed (Clouvider), для определения внешнего IP — Cloudflare. Внизу экрана виден последний успешный замер. Нажми на текущую скорость, чтобы увидеть время замера, объём трафика и внешний IP.")
        }
        2->LazyColumn{items(20){i->
         Box(Modifier.fillMaxWidth().padding(vertical=5.dp).height(90.dp).clip(RoundedCornerShape(16.dp)).clickable{

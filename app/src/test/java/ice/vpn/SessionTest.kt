@@ -411,3 +411,123 @@ class RecoveryTest {
   }
  }
 }
+
+class SamplePolicyTest {
+ @Test fun defaultDoesNotGenerateTraffic(){
+  val policy=SamplePolicy(false)
+  assertFalse(policy.request())
+  repeat(100){assertFalse(policy.tick(30,false))}
+  assertTrue(policy.request())
+ }
+ @Test fun autoWaitsForHealthyChecksAndRunsOnlyOnce(){
+  val policy=SamplePolicy(true)
+  repeat(3){assertFalse(policy.tick(29,false))}
+  assertTrue(policy.tick(29,false))
+  assertTrue(policy.request())
+  repeat(100){assertFalse(policy.tick(29,false))}
+ }
+ @Test fun manualConsumesAutomaticAttempt(){
+  val policy=SamplePolicy(true)
+  assertFalse(policy.tick(50,false))
+  assertTrue(policy.request())
+  repeat(12){assertFalse(policy.tick(25,false))}
+ }
+ @Test fun noRetryAfterLossOrSluggishResponse(){
+  for(restored in listOf(false,true)){
+   val policy=SamplePolicy(true)
+   repeat(3){assertFalse(policy.tick(30,false))}
+   assertFalse(policy.tick(if(restored)30 else 450,restored))
+   assertFalse(policy.request())
+   repeat(15){assertFalse(policy.tick(30,false))}
+   assertTrue(policy.request())
+  }
+ }
+ @Test fun slowProbeCancelsLoadBeforeBackupAndBlocksManualRace()=runBlocking{
+  val policy=SamplePolicy(true)
+  policy.tick(25,false)
+  var calls=0
+  val cancelled=CompletableDeferred<Unit>()
+  val load=launch(start=CoroutineStart.UNDISPATCHED){
+   try{awaitCancellation()}finally{cancelled.complete(Unit)}
+  }
+  assertTrue(withTimeout(2000){
+   probeLink(10,slow={
+    policy.suspendSampling()
+    load.cancel()
+    assertFalse(policy.request())
+   }){
+    if(++calls==1)awaitCancellation()
+    assertFalse(policy.request())
+    cancelled.await()
+    true
+   }
+  })
+  assertFalse(policy.tick(500,false))
+  assertFalse(policy.request())
+  assertFalse(policy.tick(15,false))
+  assertTrue(policy.request())
+ }
+ @Test fun noConcurrentTransfersAcrossSessions()=runBlocking{
+  val entered=CompletableDeferred<Unit>()
+  val job=launch{
+   singleTransfer<Unit>{entered.complete(Unit);awaitCancellation()}
+  }
+  withTimeout(2000){entered.await()}
+  assertNull(singleTransfer<Boolean>{fail();true})
+  job.cancelAndJoin()
+  assertEquals(true,singleTransfer{true})
+ }
+ @Test fun cancellationDisconnectsAStalledTransfer()=runBlocking{
+  val entered=CompletableDeferred<Unit>()
+  val closed=CountDownLatch(1)
+  val connection=object:java.net.HttpURLConnection(java.net.URL("https://example.invalid/")){
+   override fun disconnect(){closed.countDown()}
+   override fun connect(){}
+   override fun usingProxy()=false
+  }
+  val job=launch(Dispatchers.IO){
+   useConnection(connection){
+    entered.complete(Unit)
+    check(closed.await(5,java.util.concurrent.TimeUnit.SECONDS))
+   }
+  }
+  withTimeout(3000){entered.await();job.cancelAndJoin()}
+  assertEquals(0L,closed.count)
+ }
+ @Test fun congestionCannotPostponeBlockingInAnyMode()=runBlocking{
+  for(mode in 0..2){
+   val routes=Routes(mode,setOf("selected"),"self")
+   val policy=SamplePolicy(true)
+   val events=mutableListOf<String>()
+   var active=false
+   var recovered=false
+   val job=launch{
+    superviseLink(routes.split,{events+="guard"},{events+=if(it)"split" else "full"},{
+     if(!active)true else probeLink(5,slow={policy.suspendSampling();events+="cancel"}){
+      if(events.last()=="cancel")awaitCancellation()
+      delay(40)
+      throw SocketTimeoutException()
+     }
+    },{_,e->
+     assertTrue(e is SocketTimeoutException)
+     assertEquals(listOf("cancel","guard"),events.takeLast(2))
+     active=false
+     recovered=true
+     events+="lost"
+    },{
+     if(recovered){
+      assertFalse(policy.tick(20,true))
+      events+="restored"
+      currentCoroutineContext().cancel()
+     }else{
+      policy.tick(20,false)
+      active=true
+     }
+    },{yield()})
+   }
+   withTimeout(3000){job.join()}
+   assertEquals("restored",events.last())
+   assertEquals(1,events.count{it=="lost"})
+  }
+ }
+}

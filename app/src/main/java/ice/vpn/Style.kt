@@ -84,6 +84,7 @@ val LocalArt=staticCompositionLocalOf<Art>{error("Artwork unavailable")}
    if(update)Box(Modifier.size(11.dp).background(Color(0xfff06225),CircleShape).align(Alignment.TopEnd))
   }
  }
+ val measuring by Live.sampling.collectAsState()
  if(details)AlertDialog(onDismissRequest={details=false},
   containerColor=MaterialTheme.colorScheme.surface,
   titleContentColor=MaterialTheme.colorScheme.onSurface,
@@ -93,5 +94,10 @@ val LocalArt=staticCompositionLocalOf<Art>{error("Artwork unavailable")}
      val whenMeasured=SimpleDateFormat("dd.MM.yyyy, HH:mm",Locale("ru")).format(Date(it.measuredAt))
      "\n\nПоследний замер · $whenMeasured\n"+it.summary()
     }?:""))},
+  dismissButton={
+   if(data.state==Phase.ON)TextButton(
+    onClick={Live.sampleRequests.tryEmit(data.start)},enabled=measuring==null && data.sampleReady
+   ){Text(if(measuring==null)"Измерить скорость" else "Идёт замер…")}
+  },
   confirmButton={TextButton({details=false}){Text("Закрыть")}})
 }

@@ -19,8 +19,10 @@ enum class Phase(val label:String){
  OFF("Отключено"), START("Подключение…"), ON("Подключено"), LOST("Нет связи"), STOP("Отключение…"), ERROR("VPN остановлен")
 }
 data class Info(val state:Phase=Phase.OFF,val start:Long=0,val rx:Long=0,val tx:Long=0,
- val down:Double=0.0,val out:Double=0.0,val ms:Long=0,val ip:String="")
+ val down:Double=0.0,val out:Double=0.0,val ms:Long=0,val ip:String="",val sampleReady:Boolean=false)
 object Live {
+ internal val sampling=MutableStateFlow<Job?>(null)
+ internal val sampleRequests=kotlinx.coroutines.flow.MutableSharedFlow<Long>(extraBufferCapacity=1)
  val info=MutableStateFlow(Info())
  val state get()=info.value.state
  val up get()=state==Phase.ON
@@ -92,7 +94,7 @@ class Ice:VpnService(){
    .build()
  }
  private fun state(next:Phase,alert:String?=null){
-  Live.info.value=Live.info.value.copy(state=next)
+  Live.info.value=Live.info.value.copy(state=next,sampleReady=false)
   runCatching{nm.notify(1,notification()); if(alert!=null)nm.notify(2,notification(alert));Widget.refresh(this)}
  }
  override fun onStartCommand(i:Intent?,flags:Int,id:Int):Int{
@@ -111,14 +113,37 @@ class Ice:VpnService(){
   routes.validate()
   val t=withContext(Dispatchers.IO){Tunnel(this@Ice,routes)}
   var test:Job?=null
-  var attempts=0
-  val measured=java.util.concurrent.atomic.AtomicBoolean(false)
+  var address:Job?=null
+  val policy=SamplePolicy(p.autoSample())
+  var wasSampling=false
   var last=0L to 0L
   var stamp=elapsedRealtime()
   var latency=0L
   var stage=Event.GUARD
   var lastRescue:Long?=null
   val cm=getSystemService(ConnectivityManager::class.java)
+  fun startSample(start:Long){
+   if(!Live.up || start!=Live.info.value.start || test?.isCompleted==false || updateRunning.get())return
+   if(!policy.request())return
+   test=scope.launch{
+    val owner=currentCoroutineContext().job
+    Live.sampling.value=owner
+    try{
+     withTimeoutOrNull(8000){
+      withContext(Dispatchers.IO){singleTransfer{measure(start)}}
+     }
+    }catch(e:CancellationException){throw e}
+    catch(e:Exception){record(Event.SPEED,e)}
+    finally{Live.sampling.compareAndSet(owner,null)}
+   }
+  }
+  fun suspendSampling(){
+   policy.suspendSampling()
+   Live.info.update{it.copy(sampleReady=false)}
+   wasSampling=wasSampling || test?.isActive==true
+   test?.cancel()
+  }
+  val requests=scope.launch{Live.sampleRequests.collect{startSample(it)}}
   try{
    superviseLink(routes.split,block={
     withContext(Dispatchers.IO){t.block()}
@@ -132,6 +157,7 @@ class Ice:VpnService(){
      cm.activeNetwork?.let{cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}==true
     },{delay(it)})
     stage=if(stage==Event.SPLIT || stage==Event.SPLIT_PROBE)Event.SPLIT_PROBE else Event.PROBE
+    wasSampling=test?.isActive==true
     val begin=elapsedRealtime()
     val net=cm.activeNetwork
     fun currentVpn()=net!=null && net==cm.activeNetwork &&
@@ -145,7 +171,7 @@ class Ice:VpnService(){
       }
      }
      verifyPath(fullOnline=Live.up && !routes.split,current=::currentVpn,rescued={rescued=true},
-      primary={probeLink(rescued={rescued=true}){udp(1500)}},
+      primary={probeLink(rescued={rescued=true},slow=::suspendSampling){udp(1500)}},
       fallback={scope.readAsync{currentVpn() && tunnelHttps(net)}},
       confirm={udp(450)})
     }
@@ -156,8 +182,9 @@ class Ice:VpnService(){
     latency=elapsedRealtime()-begin
     ok
    },lost={_,error->
-    val measuring=test?.isActive==true
-    test?.cancel()
+    val measuring=wasSampling || test?.isActive==true
+    suspendSampling()
+    address?.cancel()
     if(Live.state!=Phase.LOST){
      state(Phase.LOST,"Интернет заблокирован. Восстанавливаем VPN")
      record(stage,error)
@@ -166,20 +193,16 @@ class Ice:VpnService(){
     }
    },online={
     val now=elapsedRealtime()
+    val restored=Live.state==Phase.LOST
     if(!Live.up){
-     val restored=Live.state==Phase.LOST
-     Live.info.value=Live.info.value.copy(start=now)
+     Live.info.value=Live.info.value.copy(start=now,ip="")
      state(Phase.ON,if(restored)"Защищённое соединение восстановлено" else null)
      record(if(restored)Event.RESTORED else Event.ON)
-     if(!measured.get() && attempts<2){
-      val retry=attempts++>0
-      test=scope.launch(Dispatchers.IO){
-       try{if(measure(now,retry))measured.set(true)}
-       catch(e:CancellationException){throw e}
-       catch(e:Exception){record(Event.SPEED,e)}
-      }
-     }
+     address=scope.launch(Dispatchers.IO){lookupAddress(now)}
     }
+    val automatic=policy.tick(latency,restored)
+    Live.info.update{it.copy(sampleReady=policy.available)}
+    if(automatic)startSample(Live.info.value.start)
     val b=withContext(Dispatchers.IO){runCatching{t.counters()}.getOrNull()}
     if(b!=null){
      val sec=(now-stamp).coerceAtLeast(1)/1000.0
@@ -191,30 +214,35 @@ class Ice:VpnService(){
     runCatching{nm.notify(1,notification())}
    })
   }finally{
-   test?.cancel()
+   requests.cancel()
+   suspendSampling()
+   address?.cancel()
    withContext(NonCancellable+Dispatchers.IO){t.close()}
   }
  }
- private suspend fun measure(start:Long,retry:Boolean):Boolean{
-  fun connected()=Live.info.value.let{it.state==Phase.ON && it.start==start}
+ private fun activeVpn():android.net.Network?{
   val cm=getSystemService(ConnectivityManager::class.java)
-  fun vpn()=cm.activeNetwork?.takeIf{cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true}
-  val network=withTimeoutOrNull(4000L){
-   var current=vpn()
-   while(current==null){delay(150);current=vpn()}
-   current
-  } ?: return false
-  val addr=runCatching{
-   val ip=network.openConnection(URL("https://speed.cloudflare.com/cdn-cgi/trace")).apply{connectTimeout=4000;readTimeout=4000}
-   ip.getInputStream().bufferedReader().useLines{lines->lines.firstOrNull{it.startsWith("ip=")}?.drop(3)}
-  }.getOrNull()
-  currentCoroutineContext().ensureActive()
-  if(!connected())return false
-  if(addr!=null)Live.info.update{if(it.start==start)it.copy(ip=addr) else it}
-  if(p.measureSpeed(::connected){upload,down->sample(network,upload,down,retry)})return true
-  if(retry)return false
-  delay(1500)
-  return connected() && p.measureSpeed(::connected){upload,down->sample(network,upload,down,true)}
+  return cm.activeNetwork?.takeIf{cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true}
+ }
+ private suspend fun lookupAddress(start:Long){
+  try{
+   val network=activeVpn() ?: return
+   val ip=network.openConnection(URL("https://speed.cloudflare.com/cdn-cgi/trace")) as java.net.HttpURLConnection
+   ip.connectTimeout=2500
+   ip.readTimeout=2500
+   ip.instanceFollowRedirects=false
+   val addr=useConnection(ip){
+    ip.inputStream.bufferedReader().useLines{lines->lines.firstOrNull{it.startsWith("ip=")}?.drop(3)}
+   } ?: return
+   currentCoroutineContext().ensureActive()
+   if(network==activeVpn())Live.info.update{if(it.state==Phase.ON && it.start==start)it.copy(ip=addr) else it}
+  }catch(e:CancellationException){throw e}
+  catch(_:Exception){}
+ }
+ private suspend fun measure(start:Long){
+  val network=activeVpn() ?: return
+  fun connected()=Live.info.value.let{it.state==Phase.ON && it.start==start} && network==activeVpn()
+  if(connected() && !p.measureSpeed(::connected){upload,_->sample(network,upload)} && connected())record(Event.SPEED)
  }
  override fun onRevoke(){scope.launch{record(Event.REVOKED);p.edit().putBoolean("wanted",false).apply();gate.request(false,lastId){}}}
  override fun onDestroy(){

@@ -64,13 +64,14 @@ internal suspend fun <T> CoroutineScope.readAsync(read:()->T):T{
 // A failed primary is final. No retry window during which excluded apps can
 // keep bypassing the tunnel after a detected failure.
 internal suspend fun probeLink(
- waitMs:Long=450, rescued:()->Unit={}, checkLink:suspend ()->Boolean
+ waitMs:Long=450, rescued:()->Unit={}, slow:()->Unit={}, checkLink:suspend ()->Boolean
 ):Boolean=supervisorScope{
  val first=async{checkLink()}
  try{
   val fast=withTimeoutOrNull(waitMs){first.await()}
   if(fast!=null)return@supervisorScope fast
   if(first.isCompleted)return@supervisorScope first.await()
+  slow()
   val backup=async{
    try{checkLink()}
    catch(e:CancellationException){throw e}

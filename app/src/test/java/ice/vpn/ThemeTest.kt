@@ -15,6 +15,15 @@ import kotlinx.coroutines.*
 class ThemeTest {
  private val prefs get()=RuntimeEnvironment.getApplication().p
  @Before fun clearSpeed(){prefs.edit().remove(SPEED_KEY).commit()}
+ @Test fun activeSpeedTestIsOptIn(){
+  val p=prefs
+  p.edit().remove(AUTO_SAMPLE).commit()
+  Assert.assertFalse(p.autoSample())
+  try{
+   p.edit().putBoolean(AUTO_SAMPLE,true).commit()
+   Assert.assertTrue(p.autoSample())
+  }finally{p.edit().remove(AUTO_SAMPLE).commit()}
+ }
  @Test fun removeExpiredAndLimitDiagnostics(){
   val now=RETENTION*2
   val rows=org.json.JSONArray()
