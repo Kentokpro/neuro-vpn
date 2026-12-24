@@ -133,6 +133,11 @@ class ThemeTest {
    }
    Assert.assertEquals(Phase.entries.size,summaries)
    renderer.draw(canvas,sample,"00:12:34",0,1f,saved)
+   // Export the same dashboard used in the app, with deterministic sample data.
+   val preview=File(dir,"themes").apply{mkdirs()}
+   File(preview,(n+1).toString().padStart(2,'0')+".webp").outputStream().use{
+    Assert.assertTrue(image.compress(Bitmap.CompressFormat.WEBP_LOSSY,88,it))
+   }
    val x=n%5*220;val y=n/5*429
    gallery.drawBitmap(image,null,Rect(x,y,x+220,y+429),Paint(Paint.FILTER_BITMAP_FLAG))
    val k=changed.indexOf(n)

@@ -102,6 +102,20 @@ class Publication(unittest.TestCase):
         ports.write_text("bad configuration")
         self.run_guard(expect=b"invalid private port reference")
 
+    def test_swapped_preview(self):
+        image = self.root / "docs/themes/01.webp"
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b"replacement")
+        self.git("add", "docs/themes/01.webp")
+        self.run_guard(expect=b"unreviewed artwork")
+
+    def test_unknown_preview(self):
+        image = self.root / "docs/themes/99.webp"
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b"new")
+        self.git("add", "docs/themes/99.webp")
+        self.run_guard(expect=b"unapproved")
+
     def test_forced_file(self):
         (self.root / "private.log").write_text("data")
         self.git("add", "-f", "private.log")

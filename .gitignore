@@ -39,5 +39,6 @@
 **/*.bugreport
 **/logcat*
 
+!docs/themes/[0-9][0-9].webp
 !test_audit.py
 !AGENTS.md
