@@ -128,3 +128,18 @@ class InstallerTest {
   }finally{file.delete()}
  }
 }
+
+class UpgradeTest {
+ @Test fun directFrom119()=runBlocking{
+  for(on in listOf(false,true)){
+   var vpn=on
+   val steps=mutableListOf<String>()
+   assertTrue(runPipeline({
+    awaitDirect({vpn},{steps+="stop";vpn=false},{!vpn},{fail()})
+   },{assertFalse(vpn);steps+="version";13L},11L,{true},{fail()},{
+    assertEquals(13L,it);steps+="install"
+   }))
+   assertEquals((if(on)listOf("stop") else emptyList<String>())+listOf("version","install"),steps)
+  }
+ }
+}

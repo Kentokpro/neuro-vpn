@@ -12,9 +12,9 @@ private val random=SecureRandom()
 
 // The socket is bound to the selected VPN before connect. There is no direct
 // fallback. WireGuard authenticates the peer; the nonce correlates one response.
-internal fun tunnelCheck(network:Network,ensureActive:()->Unit):Boolean =
+internal fun tunnelCheck(network:Network,budget:Int=1500,ensureActive:()->Unit):Boolean =
  checkDatagram(InetSocketAddress("10.77.0.1",BuildConfig.API_PORT),
-  {network.bindSocket(it)}, {SystemClock.elapsedRealtime()},ensureActive=ensureActive)
+  {network.bindSocket(it)}, {SystemClock.elapsedRealtime()},budget,ensureActive)
 
 internal fun checkDatagram(target:InetSocketAddress,bind:(DatagramSocket)->Unit,
  clock:()->Long,budget:Int=1500,ensureActive:()->Unit={}):Boolean {
@@ -45,4 +45,19 @@ internal fun checkDatagram(target:InetSocketAddress,bind:(DatagramSocket)->Unit,
   }
   throw SocketTimeoutException()
  }
+}
+
+// Never consult the public endpoint or the system default route here.
+internal fun tunnelHttps(network:Network):Boolean{
+ val url=java.net.URL("https://10.77.0.1:${BuildConfig.API_PORT}/ping")
+ val c=network.openConnection(url) as javax.net.ssl.HttpsURLConnection
+ return try{
+  c.sslSocketFactory=pinned
+  c.instanceFollowRedirects=false
+  c.useCaches=false
+  c.connectTimeout=850
+  c.readTimeout=850
+  c.setRequestProperty("Connection","close")
+  c.responseCode==200 && c.inputStream.use{it.read()=='o'.code && it.read()=='k'.code && it.read()==-1}
+ }finally{c.disconnect()}
 }

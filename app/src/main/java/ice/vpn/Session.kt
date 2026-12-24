@@ -12,6 +12,19 @@ internal class Routes(val mode:Int, selected:Set<String>, own:String){
  fun validate(count:Int=apps.size){
   if(mode==1 && count==0)throw EmptySelection()
  }
+ // Keep the control socket inside the VPN for both per-app policies.
+ fun configure(own:String,allow:(String)->Unit,exclude:(String)->Unit){
+  if(mode==0)return
+  if(mode==1)allow(own)
+  var applied=0
+  for(pkg in apps){
+   try{
+    if(mode==1)allow(pkg) else exclude(pkg)
+    applied++
+   }catch(_:android.content.pm.PackageManager.NameNotFoundException){continue}
+  }
+  validate(applied)
+ }
 }
 
 // All commands and callbacks run on Main. The lock outlives a destroyed service.
@@ -73,6 +86,51 @@ internal suspend fun probeLink(
    }
   }finally{backup.cancel()}
  }finally{first.cancel()}
+}
+
+// A slow UDP exchange can also be confirmed via pinned HTTPS on the SAME
+// VPN network. A failed or late fallback cannot extend the primary deadline.
+internal suspend fun verifyPath(
+ fullOnline:Boolean, current:()->Boolean, rescued:()->Unit,
+ primary:suspend ()->Boolean, fallback:suspend ()->Boolean,
+ confirm:suspend ()->Boolean, fallbackDelay:Long=600
+):Boolean=supervisorScope{
+ if(!current())return@supervisorScope false
+ val main=async{primary()}
+ val other=async{
+  delay(fallbackDelay)
+  try{current() && fallback()}
+  catch(e:CancellationException){throw e}
+  catch(_:Exception){false}
+ }
+ val ok=try{
+  try{
+   select<Boolean>{
+    main.onAwait{it}
+    other.onAwait{answer->
+     if(!answer || main.isCompleted)main.await()
+     else{rescued();true}
+    }
+   }
+  }finally{other.cancel();main.cancel()}
+ }catch(e:java.net.SocketTimeoutException){
+  // All routes are still captured by the same full tunnel. No retry
+  // on a route change, during startup, or with any per-app exclusions.
+  if(!fullOnline || !current())throw e
+  if(withTimeoutOrNull(500L){confirm()}!=true)throw e
+  rescued()
+  true
+ }
+ ok && current()
+}
+
+// Only wait for Android to publish a new full VPN, never an established
+// or split route. The initial full interface already covers all apps.
+internal suspend fun awaitFullNetwork(visible:()->Boolean, wait:suspend (Long)->Unit){
+ repeat(8){
+  if(visible())return
+  wait(100)
+ }
 }
 
 internal suspend fun superviseLink(

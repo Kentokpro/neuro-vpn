@@ -231,3 +231,183 @@ class ProbeTest {
   }
  }
 }
+
+class RecoveryTest {
+ private class End:Exception()
+ private fun plan(mode:Int)=Routes(mode,setOf("selected","self"),"self")
+ @Test fun exactAndroidApplicationLists(){
+  for(mode in 0..2){
+   val allowed=mutableListOf<String>()
+   val excluded=mutableListOf<String>()
+   plan(mode).configure("self",{allowed.add(it)},{excluded.add(it)})
+   assertEquals(if(mode==1)listOf("self","selected") else emptyList<String>(),allowed)
+   assertEquals(if(mode==2)listOf("selected") else emptyList<String>(),excluded)
+  }
+ }
+ @Test fun briefTimeoutKeepsOnlyAnEstablishedFullTunnel()=runBlocking{
+  for(mode in 0..2){
+   val split=plan(mode).split
+   val steps=mutableListOf<String>()
+   var connected=false
+   var checked=false
+   try{
+    superviseLink(split,{steps+="block"},{steps+=if(it)"split" else "full"},{
+     if(!connected || checked)true else{
+      checked=true
+      verifyPath(!split,{true},{steps+="rescued"},
+       {throw SocketTimeoutException()},{fail();false},{steps+="confirm";true})
+     }
+    },{partial,error->
+     assertTrue(partial && error is SocketTimeoutException)
+     assertEquals("block",steps.last())
+     steps+="lost"
+    },{
+     steps+="up"
+     if(connected)throw End()
+     connected=true
+    },{check(steps.size<12)})
+   }catch(_:End){}
+   val expected=if(split)listOf("block","full","split","up","block","lost","full","split","up")
+    else listOf("block","full","up","confirm","rescued","up")
+   assertEquals(expected,steps)
+  }
+ }
+ @Test fun missingVpnOrChangedNetworkCannotPass()=runBlocking{
+  for(full in listOf(false,true)){
+   var same=false
+   suspend fun verify()=verifyPath(full,{same},{fail()},{same=false;true},{fail();false},{fail();false})
+   assertFalse(verify())
+   same=true
+   assertFalse(verify())
+   same=true
+   try{
+    verifyPath(full,{same},{fail()},{same=false;throw SocketTimeoutException()},{false},{fail();true})
+    fail()
+   }catch(_:SocketTimeoutException){}
+  }
+ }
+ @Test fun healthyUdpNeverOpensHttps()=runBlocking{
+  repeat(100){
+   assertTrue(verifyPath(true,{true},{fail()},{true},{fail();false},{fail();false}))
+  }
+ }
+ @Test fun httpsCanRescueUdpInEveryMode()=runBlocking{
+  for(mode in 0..2){
+   var cancelled=false
+   var rescued=0
+   assertTrue(withTimeout(2000){
+    verifyPath(!plan(mode).split,{true},{rescued++},
+     {try{awaitCancellation()}finally{cancelled=true}},{true},{fail();false},5)
+   })
+   assertTrue(cancelled)
+   assertEquals(1,rescued)
+  }
+ }
+ @Test fun stalledHttpsCannotPostponeBlocking()=runBlocking{
+  val started=CompletableDeferred<Unit>()
+  var cancelled=false
+  try{
+   withTimeout(2000){
+    verifyPath(false,{true},{fail()},{started.await();throw SocketTimeoutException()},
+     {started.complete(Unit);try{awaitCancellation()}finally{cancelled=true}},{fail();true},5)
+   }
+   fail()
+  }catch(_:SocketTimeoutException){}
+  assertTrue(cancelled)
+ }
+ @Test fun httpsErrorDoesNotOverrideUdp()=runBlocking{
+  val attempted=CompletableDeferred<Unit>()
+  assertTrue(withTimeout(2000){
+   verifyPath(false,{true},{fail()},{attempted.await();yield();true},
+    {attempted.complete(Unit);throw javax.net.ssl.SSLException("test")},{fail();false},5)
+  })
+ }
+ @Test fun confirmationIsBounded()=runBlocking{
+  try{
+   withTimeout(2000){
+    verifyPath(true,{true},{fail()},{throw SocketTimeoutException()},{false},{awaitCancellation()})
+   }
+   fail()
+  }catch(_:SocketTimeoutException){}
+  Unit
+ }
+ @Test fun stopDuringConfirmationDoesNotReconnect()=runBlocking{
+  val active=CompletableDeferred<Unit>()
+  val job=launch{
+   verifyPath(true,{true},{fail()},{throw SocketTimeoutException()},{false},{active.complete(Unit);awaitCancellation()})
+   fail()
+  }
+  withTimeout(2000){active.await();job.cancelAndJoin()}
+  assertTrue(job.isCancelled)
+ }
+ @Test fun androidPublicationWaitIsBounded()=runBlocking{
+  for(time in listOf(0L,300L,800L,3000L)){
+   var elapsed=0L
+   awaitFullNetwork({elapsed>=time},{elapsed+=it})
+   assertEquals(minOf(time,800L),elapsed)
+  }
+ }
+ @Test fun outageRecoveryStressAllPolicies()=runBlocking{
+  for(mode in 0..2){
+   val split=plan(mode).split
+   var state="none"
+   var online=false
+   var losses=0
+   var restores=0
+   var guards=0
+   var confirmations=0
+   try{
+    withTimeout(6000){
+     superviseLink(split,{
+      state="guard"
+      guards++
+     },{partial->
+      if(partial)assertEquals("verified",state) else assertEquals("guard",state)
+      state=if(partial)"split" else "full"
+     },{
+      if(online)verifyPath(!split,{true},{fail()},{throw SocketTimeoutException()},
+       {false},{confirmations++;false})
+      else{
+       if(state=="full")state="verified"
+       true
+      }
+     },{partial,error->
+      assertEquals("guard",state)
+      assertEquals(split,partial)
+      assertTrue(error is SocketTimeoutException)
+      online=false
+      losses++
+     },{
+      assertEquals(if(split)"split" else "verified",state)
+      online=true
+      if(++restores==101)throw End()
+     },{yield()})
+    }
+   }catch(_:End){}
+   assertEquals(100,losses)
+   assertEquals(101,guards)
+   assertEquals(if(split)0 else 100,confirmations)
+  }
+ }
+ @Test fun manualStopDuringSustainedLossReleasesAllModes()=runBlocking{
+  for(mode in 0..2){
+   val blocked=CompletableDeferred<Unit>()
+   var route="direct"
+   var up=false
+   var losses=0
+   val job=launch{
+    try{
+     superviseLink(plan(mode).split,{route="guard"},{route=if(it)"split" else "full"},
+      {!up},{_,_->
+       assertNotEquals("split",route)
+       assertNotEquals("direct",route)
+       if(++losses==8){assertEquals("guard",route);blocked.complete(Unit)}
+      },{assertFalse(up);up=true},{yield()})
+    }finally{route="direct"}
+   }
+   withTimeout(2000){blocked.await();job.cancelAndJoin()}
+   assertEquals("direct",route)
+   assertEquals(8,losses)
+  }
+ }
+}

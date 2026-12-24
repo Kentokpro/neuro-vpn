@@ -128,18 +128,27 @@ class Ice:VpnService(){
     last=0L to 0L
     stamp=elapsedRealtime()
    },probe={
+    if(stage==Event.FULL)awaitFullNetwork({
+     cm.activeNetwork?.let{cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}==true
+    },{delay(it)})
     stage=if(stage==Event.SPLIT || stage==Event.SPLIT_PROBE)Event.SPLIT_PROBE else Event.PROBE
     val begin=elapsedRealtime()
     val net=cm.activeNetwork
     fun currentVpn()=net!=null && net==cm.activeNetwork &&
      cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true
     var rescued=false
-    val ok=net!=null && currentVpn() && probeLink(rescued={rescued=true}){
-     val attempt=currentCoroutineContext()
-     scope.readAsync{
-      currentVpn() && tunnelCheck(net){attempt.ensureActive()}
+    val ok=net!=null && run{
+     suspend fun udp(budget:Int):Boolean{
+      val attempt=currentCoroutineContext()
+      return scope.readAsync{
+       currentVpn() && tunnelCheck(net,budget){attempt.ensureActive()}
+      }
      }
-    } && currentVpn()
+     verifyPath(fullOnline=Live.up && !routes.split,current=::currentVpn,rescued={rescued=true},
+      primary={probeLink(rescued={rescued=true}){udp(1500)}},
+      fallback={scope.readAsync{currentVpn() && tunnelHttps(net)}},
+      confirm={udp(450)})
+    }
     if(ok && rescued && (lastRescue?.let{begin-it>=60000}?:true)){
      lastRescue=begin
      record(Event.PROBE_RESCUED)

@@ -30,17 +30,7 @@ internal class Tunnel(private val service:VpnService,private val routes:Routes) 
  private fun builder(split:Boolean):VpnService.Builder {
   val b=service.Builder().setSession("neuro-vpn").setMtu(1280).addAddress(ip,32)
     .addRoute("0.0.0.0",0).addRoute("::",0).addDnsServer("1.1.1.1").addDnsServer("1.0.0.1").setBlocking(true)
-  if(split){
-   var applied=0
-   if(routes.mode==1)b.addAllowedApplication(service.packageName)
-   for(pkg in routes.apps){
-    try{
-     if(routes.mode==1)b.addAllowedApplication(pkg) else b.addDisallowedApplication(pkg)
-     applied++
-    }catch(_:android.content.pm.PackageManager.NameNotFoundException){continue}
-   }
-   routes.validate(applied)
-  }
+  if(split)routes.configure(service.packageName,{b.addAllowedApplication(it)},{b.addDisallowedApplication(it)})
   return b
  }
  fun block(){
