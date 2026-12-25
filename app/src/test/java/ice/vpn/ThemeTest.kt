@@ -15,14 +15,18 @@ import kotlinx.coroutines.*
 class ThemeTest {
  private val prefs get()=RuntimeEnvironment.getApplication().p
  @Before fun clearSpeed(){prefs.edit().remove(SPEED_KEY).commit()}
- @Test fun activeSpeedTestIsOptIn(){
-  val p=prefs
-  p.edit().remove(AUTO_SAMPLE).commit()
-  Assert.assertFalse(p.autoSample())
+ private suspend fun android.content.SharedPreferences.measureSpeed(connected:()->Boolean,read:suspend (Boolean,Double)->Double):Boolean{
+  val pair=try{speedPair(connected,read)}catch(e:CancellationException){throw e}catch(_:Exception){null} ?: return false
+  saveSpeed(pair)
+  return true
+ }
+ @Test fun obsoleteOptOutDoesNotSuppressPreflight()=runBlocking{
+  prefs.edit().putBoolean("autoSample",false).commit()
   try{
-   p.edit().putBoolean(AUTO_SAMPLE,true).commit()
-   Assert.assertTrue(p.autoSample())
-  }finally{p.edit().remove(AUTO_SAMPLE).commit()}
+   val r=measureWindow({true},{speedPair({true}){up,_->if(up)1.0 else 2.0}})
+   prefs.saveSpeed(requireNotNull(r.pair))
+   Assert.assertEquals(2.0,prefs.lastSpeed()!!.down,0.0)
+  }finally{prefs.edit().remove("autoSample").commit()}
  }
  @Test fun removeExpiredAndLimitDiagnostics(){
   val now=RETENTION*2

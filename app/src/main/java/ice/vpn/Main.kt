@@ -1,6 +1,13 @@
 package ice.vpn
 
 import android.os.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalDensity
+import androidx.core.graphics.drawable.toBitmap
+import android.view.HapticFeedbackConstants
 import android.content.*
 import android.net.VpnService
 import androidx.activity.*
@@ -58,7 +65,28 @@ internal fun backPage(page:Int)=when(page){
  }
 }
 
+internal data class AppEntry(val pkg:String,val title:String)
+internal fun selectedCount(all:List<AppEntry>,selected:Set<String>)=all.count{it.pkg in selected}
+internal fun visibleApps(apps:List<AppEntry>,query:String):List<AppEntry>{
+ val q=query.trim()
+ return if(q.isEmpty())apps else apps.filter{it.title.contains(q,true) || it.pkg.contains(q,true)}
+}
+
 class Main:ComponentActivity(){
+ @Composable private fun AppIcon(entry:AppEntry){
+  val size=with(LocalDensity.current){36.dp.roundToPx()}
+  val icon by produceState<ImageBitmap?>(null,entry.pkg,size){
+   value=withContext(Dispatchers.IO){
+    try{packageManager.getApplicationIcon(entry.pkg).toBitmap(size,size).asImageBitmap()}
+    catch(_:android.content.pm.PackageManager.NameNotFoundException){null}
+    catch(_:RuntimeException){null}
+   }
+  }
+  Box(Modifier.size(36.dp),contentAlignment=Alignment.Center){
+   icon?.let{Image(it,null,Modifier.fillMaxSize())} ?: Text(entry.title.take(1))
+  }
+ }
+
  private val consent=registerForActivityResult(ActivityResultContracts.StartActivityForResult()){if(it.resultCode==RESULT_OK)startForegroundService(command(true))}
  private fun flip(){
   if(Live.busy||updateRunning.get())return
@@ -83,7 +111,6 @@ class Main:ComponentActivity(){
   var theme by remember{mutableIntStateOf(p.getInt("theme",2))}
   var page by rememberSaveable{mutableIntStateOf(if(p.getBoolean("active",false))0 else -1)}
   var mode by remember{mutableIntStateOf(p.getInt("mode",0))}
-  var sampleAuto by remember{mutableStateOf(p.autoSample())}
   var auto by remember{mutableStateOf(p.getBoolean("auto",false))}
   var msg by remember{mutableStateOf("")}
   var loading by remember{mutableStateOf(false)}
@@ -181,11 +208,6 @@ class Main:ComponentActivity(){
          Text("Подключать после перезагрузки",Modifier.weight(1f))
          Switch(auto,{auto=it;p.edit().putBoolean("auto",it).apply()})
         }
-        Row(verticalAlignment=Alignment.CenterVertically){
-         Text("Замер скорости при подключении",Modifier.weight(1f))
-         Switch(sampleAuto,{sampleAuto=it;p.edit().putBoolean(AUTO_SAMPLE,it).apply()})
-        }
-        Text("Действует со следующего подключения. Замер создаёт нагрузку на сеть. Его можно запустить вручную по нажатию на скорость.")
         HorizontalDivider()
         Text("neuro-vpn  "+BuildConfig.VERSION_NAME)
         if(update.text.isNotBlank())Text(update.text)
@@ -196,7 +218,7 @@ class Main:ComponentActivity(){
          Text("Обновить")
         }
         Text("Технические события VPN отправляются на твой сервер и удаляются через 30 дней. Адреса, запросы и названия приложений не записываются.")
-        Text("Для замера используется LibreSpeed (Clouvider), для определения внешнего IP — Cloudflare. Внизу экрана виден последний успешный замер. Нажми на текущую скорость, чтобы увидеть время замера, объём трафика и внешний IP.")
+        Text("При подключении VPN до пяти секунд измеряет скорость через LibreSpeed (Clouvider). Если замер не удался, подключение продолжается. Внешний IP определяется через Cloudflare. Внизу экрана виден последний успешный замер. Нажми на текущую скорость, чтобы увидеть время замера, объём трафика и внешний IP.")
        }
        2->LazyColumn{items(20){i->
         Box(Modifier.fillMaxWidth().padding(vertical=5.dp).height(90.dp).clip(RoundedCornerShape(16.dp)).clickable{
@@ -211,31 +233,70 @@ class Main:ComponentActivity(){
         }
        }}
        3->{
-        var selected by remember{mutableStateOf(p.getStringSet("apps",emptySet()).orEmpty().toSet())}
-        val apps by produceState<List<Pair<String,String>>>(emptyList()){
-         value=withContext(Dispatchers.IO){packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0)
-          .filter{it.activityInfo.packageName!=packageName}.map{it.activityInfo.packageName to it.loadLabel(packageManager).toString()}.distinctBy{it.first}.sortedBy{it.second}}
-        }
-        val editable=data.state.canEdit && !update.busy
-        if(!editable)Text("Изменить маршрутизацию можно после отключения VPN и завершения обновления.")
-        if(mode==1 && selected.isEmpty())Text("Выбери хотя бы одно приложение для подключения.")
-        modes.forEachIndexed{i,title->Row(verticalAlignment=Alignment.CenterVertically){
-         RadioButton(mode==i,{
-          if(Live.state.canEdit && !updateRunning.get()){
-           mode=i;p.edit().putInt("mode",i).apply();record(Event.MODE)
-          }
-         },enabled=editable);Text(title)
-        }}
-        if(mode!=0)LazyColumn{items(apps){(pkg,title)->
-         Row(verticalAlignment=Alignment.CenterVertically){
-          Checkbox(pkg in selected,{yes->
-           if(!Live.state.canEdit || updateRunning.get())return@Checkbox
-           selected=if(yes)selected+pkg else selected-pkg
-           p.edit().putStringSet("apps",selected).apply();record(Event.SELECTION)
-          },enabled=editable)
-          Column{Text(title);Text(pkg,fontSize=11.sp)}
+        var selected by remember{mutableStateOf(p.getStringSet("apps",emptySet()).orEmpty().toSet()-packageName)}
+        var query by rememberSaveable{mutableStateOf("")}
+        val apps by produceState<List<AppEntry>?>(null){
+         value=withContext(Dispatchers.IO){
+          packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0)
+           .filter{it.activityInfo.packageName!=packageName}.distinctBy{it.activityInfo.packageName}
+           .map{AppEntry(it.activityInfo.packageName,it.loadLabel(packageManager).toString())}
+           .sortedBy{it.title.lowercase()}
          }
-        }}
+        }
+        val count=remember(apps,selected){apps?.let{selectedCount(it,selected)}}
+        val visible=remember(apps,query){visibleApps(apps.orEmpty(),query)}
+        val editable=data.state.canEdit && !update.busy
+        val colors=MaterialTheme.colorScheme
+        val view=LocalView.current
+        fun feedback(){view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)}
+        LazyColumn(Modifier.fillMaxSize().imePadding()){
+         if(!editable)item{Text("Изменить маршрутизацию можно после отключения VPN и завершения обновления.")}
+         items(modes.size,key={"route-$it"}){i->
+          Row(Modifier.fillMaxWidth().heightIn(min=56.dp).selectable(
+           selected=mode==i,enabled=editable,role=Role.RadioButton,onClick={
+            if(mode!=i && Live.state.canEdit && !updateRunning.get()){
+             mode=i;p.edit().putInt("mode",i).apply();record(Event.MODE);feedback()
+            }
+           }).padding(end=12.dp),verticalAlignment=Alignment.CenterVertically){
+           Text(modes[i],Modifier.weight(1f),fontWeight=if(i==mode)FontWeight.SemiBold else FontWeight.Normal)
+           RadioButton(selected=mode==i,onClick=null,enabled=editable)
+          }
+         }
+         if(mode!=0){
+          item(key="search"){
+           HorizontalDivider(color=colors.onSurface.copy(alpha=.14f))
+           Row(Modifier.padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically){
+            Text("Выбрано: "+(count?.toString()?:"…"),Modifier.weight(1f),fontWeight=FontWeight.SemiBold)
+            if(query.isNotEmpty())TextButton({query=""}){Text("Сбросить поиск")}
+           }
+           if(count!=null && selected.size>count)Text("Вне списка: "+(selected.size-count),fontSize=12.sp,color=colors.onSurfaceVariant)
+           if(mode==1 && count==0)Text("Выбери хотя бы одно приложение.",color=colors.primary)
+           OutlinedTextField(query,{query=it},Modifier.fillMaxWidth().padding(bottom=12.dp),
+            singleLine=true,label={Text("Поиск приложений")},shape=RoundedCornerShape(16.dp))
+          }
+          if(apps==null)item{LinearProgressIndicator(Modifier.fillMaxWidth())}
+          else if(visible.isEmpty())item{Text("Приложения не найдены")}
+          items(visible,key={it.pkg}){entry->
+           val marked=entry.pkg in selected
+           Row(Modifier.fillMaxWidth().heightIn(min=60.dp)
+            .background(if(marked)colors.primary.copy(alpha=.085f) else Color.Transparent,RoundedCornerShape(12.dp))
+            .toggleable(value=marked,enabled=editable,role=Role.Checkbox){yes->
+             if(Live.state.canEdit && !updateRunning.get()){
+              selected=if(yes)selected+entry.pkg else selected-entry.pkg
+              p.edit().putStringSet("apps",selected).apply();record(Event.SELECTION);feedback()
+             }
+            }.padding(start=6.dp,end=12.dp,top=8.dp,bottom=8.dp),verticalAlignment=Alignment.CenterVertically){
+            AppIcon(entry)
+            Column(Modifier.weight(1f).padding(horizontal=12.dp)){
+             Text(entry.title,maxLines=2,overflow=TextOverflow.Ellipsis)
+             Text(entry.pkg,fontSize=11.sp,color=colors.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+            }
+            Checkbox(checked=marked,onCheckedChange=null,enabled=editable)
+           }
+           HorizontalDivider(Modifier.padding(start=54.dp),thickness=.5.dp,color=colors.onSurface.copy(alpha=.12f))
+          }
+         }
+        }
        }
       }
      }

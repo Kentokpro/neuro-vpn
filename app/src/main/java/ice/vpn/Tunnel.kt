@@ -7,19 +7,22 @@ import com.wireguard.config.Config
 
 // Keep the previous interface alive until Android accepts its replacement.
 // Use the pinned WireGuard Android AAR's native bridge (release shrinking is off).
+internal fun allowedDestinations(measuring:Boolean)=
+ if(measuring)"10.77.0.1/32" else "0.0.0.0/0, ::/0"
+
 internal class Tunnel(private val service:VpnService,private val routes:Routes) {
  private var handle=-1
  private var guard:ParcelFileDescriptor?=null
  private val keys=service.device()
  private val ip=keys.getString("ip")
- private val config=Config.parse("""
+ private fun config(measuring:Boolean)=Config.parse("""
  [Interface]
  Address = $ip/32
  PrivateKey = ${keys.getString("key")}
  [Peer]
  PublicKey = ${keys.getString("server")}
  Endpoint = ${BuildConfig.HOST}:${BuildConfig.WG_PORT}
- AllowedIPs = 0.0.0.0/0, ::/0
+ AllowedIPs = ${allowedDestinations(measuring)}
  PersistentKeepalive = 20
  """.trimIndent().byteInputStream()).toWgUserspaceString()
  private fun native(name:String,vararg args:Any):Any? {
@@ -37,7 +40,11 @@ internal class Tunnel(private val service:VpnService,private val routes:Routes) 
   val fd=checkNotNull(builder(false).establish())
   try{close()}finally{guard=fd}
  }
- fun open(split:Boolean) {
+ fun open(split:Boolean,measuring:Boolean=false) {
+  // Android captures both default routes, including apps normally excluded.
+  // During measurement WireGuard only has a peer for the internal gateway.
+  require(!measuring || !split)
+  val config=config(measuring)
   GoBackend(service)
   val fd=checkNotNull(builder(split).establish())
   fd.use{

@@ -1,4 +1,5 @@
 import socket
+import http.client
 import base64, hashlib, json, os, secrets, sqlite3, ssl, subprocess, threading, time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,7 +35,7 @@ def activate(key,code,auth):
         return {"ip":f"10.77.0.{n}","server":Path("server.pub").read_text().strip()}
 
 # Separate store: no request bodies, tokens, addresses or exception messages.
-EVENTS=set("APP THEME MODE SELECTION EMPTY START STOP GUARD FULL SPLIT PROBE SPLIT_PROBE ON RESTORED REVOKED ERROR OFF SPEED PATH_NONE PATH_UNVERIFIED PATH_VALIDATED PATH_UNKNOWN SPEED_BUSY PROBE_RESCUED".split())
+EVENTS=set("APP THEME MODE SELECTION EMPTY START STOP GUARD FULL SPLIT PROBE SPLIT_PROBE ON RESTORED REVOKED ERROR OFF SPEED PATH_NONE PATH_UNVERIFIED PATH_VALIDATED PATH_UNKNOWN SPEED_BUSY PROBE_RESCUED SAMPLE_OK SAMPLE_SKIP".split())
 PROBLEMS=set("NONE EMPTY TIMEOUT TLS CONNECT IO PERMISSION STATE INPUT NATIVE OTHER".split())
 RETENTION=30*86400000
 
@@ -76,6 +77,28 @@ def receive(auth,body):
     with closing(events_db()) as c, c:
         c.executemany("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?,?)",batch)
 
+# Streaming relay, fixed destination and sizes, no user-controlled URL,
+# forwarded headers, credentials, stored payloads or automatic redirects.
+SAMPLE_DOWN=2*1024*1024
+SAMPLE_UP=128*1024
+SAMPLE_HOST="fra.speedtest.clouvider.net"
+SAMPLE_SLOTS=threading.BoundedSemaphore(2)
+
+def sample_allowed(local,remote,auth):
+    if local!="10.77.0.1" or not auth or len(auth)!=43:return False
+    with closing(sqlite3.connect("devices.sqlite",timeout=.4)) as c:
+        row=c.execute("SELECT id FROM devices WHERE auth=? AND disabled=0 AND pub IS NOT NULL",(digest(auth),)).fetchone()
+    return bool(row and remote==f"10.77.0.{row[0]}")
+
+def pump(source,count,write,deadline):
+    while count:
+        if time.monotonic()>=deadline:raise TimeoutError()
+        chunk=source.read(min(16384,count))
+        if not chunk:raise EOFError()
+        if time.monotonic()>=deadline:raise TimeoutError()
+        write(chunk)
+        count-=len(chunk)
+
 class API(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
     def output(self,data,status=200,typ="application/json"):
@@ -85,7 +108,40 @@ class API(BaseHTTPRequestHandler):
         self.send_header("Content-Length",str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+    def sample(self,upload):
+        self.close_connection=True
+        if not sample_allowed(self.connection.getsockname()[0],self.client_address[0],self.headers.get("Authorization")):
+            return self.output(b"{}",403)
+        if self.headers.get("Transfer-Encoding") or (upload and self.headers.get_all("Content-Length")!=[str(SAMPLE_UP)]):
+            return self.output(b"{}",400)
+        if not SAMPLE_SLOTS.acquire(False):return self.output(b"{}",503)
+        try:
+            self.connection.settimeout(2)
+            deadline=time.monotonic()+4.5
+            with closing(http.client.HTTPSConnection(SAMPLE_HOST,timeout=2)) as origin:
+                if upload:
+                    origin.putrequest("POST","/backend/empty.php")
+                    origin.putheader("Content-Type","application/octet-stream")
+                    origin.putheader("Content-Length",str(SAMPLE_UP))
+                    origin.endheaders()
+                    # Mirror timing and size only. Never relay client data.
+                    pump(self.rfile,SAMPLE_UP,lambda part:origin.send(bytes(len(part))),deadline)
+                    with origin.getresponse() as r:
+                        if r.status!=200 or r.read(1):raise ValueError()
+                    return self.output(b"ok",typ="text/plain")
+                origin.request("GET","/backend/garbage.php?ckSize=2",headers={"Accept-Encoding":"identity"})
+                with origin.getresponse() as r:
+                    if r.status!=200 or r.headers.get_content_type()!="application/octet-stream":raise ValueError()
+                    self.send_response(200)
+                    self.send_header("Content-Type","application/octet-stream")
+                    self.send_header("Cache-Control","no-store")
+                    self.send_header("Content-Length",str(SAMPLE_DOWN))
+                    self.end_headers()
+                    pump(r,SAMPLE_DOWN,self.wfile.write,deadline)
+        finally:
+            SAMPLE_SLOTS.release()
     def do_POST(self):
+        if self.path=="/sample/up":return self.sample(True)
         try:
             if self.path=="/events":
                 size=int(self.headers["Content-Length"])
@@ -102,6 +158,7 @@ class API(BaseHTTPRequestHandler):
             time.sleep(.45)
             self.output(b"{}",403)
     def do_GET(self):
+        if self.path=="/sample/down":return self.sample(False)
         if self.path=="/ping": return self.output(b"ok")
         if self.path.startswith("/first/"):
             token=self.path[7:]

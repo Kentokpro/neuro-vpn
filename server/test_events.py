@@ -1,5 +1,5 @@
 """Offline tests. Never use live device or diagnostic databases."""
-import os, tempfile, time, unittest
+import io, os, tempfile, time, unittest
 from contextlib import closing
 from unittest.mock import patch
 import control as api
@@ -47,6 +47,63 @@ class Events(unittest.TestCase):
     def count(self):
         with closing(api.events_db()) as c:
             return c.execute("SELECT count(*) FROM events").fetchone()[0]
+    def test_sample_auth_and_binding(self):
+        token="a"*43
+        with closing(api.db()) as c, c:
+            c.execute("UPDATE devices SET auth=?",(api.digest(token),))
+        self.assertTrue(api.sample_allowed("10.77.0.1","10.77.0.1",token))
+        self.assertFalse(api.sample_allowed("10.77.0.1","10.77.0.2",token))
+        self.assertFalse(api.sample_allowed("localhost","10.77.0.1",token))
+        self.assertFalse(api.sample_allowed("10.77.0.1","10.77.0.1","b"*43))
+        with closing(api.db()) as c, c:
+            c.execute("UPDATE devices SET disabled=1")
+        self.assertFalse(api.sample_allowed("10.77.0.1","10.77.0.1",token))
+
+    def test_measurement_events(self):
+        batch=[[self.now,name,"NONE",15,35,0,2] for name in ("SAMPLE_OK","SAMPLE_SKIP")]
+        api.receive("client",dict(events=batch))
+        self.assertEqual(self.count(),2)
+
+    def test_sample_limits(self):
+        out=io.BytesIO()
+        api.pump(io.BytesIO(b"abcdefgh"),4,out.write,time.monotonic()+1)
+        self.assertEqual(out.getvalue(),b"abcd")
+        self.assertRaises(EOFError,api.pump,io.BytesIO(b""),1,out.write,time.monotonic()+1)
+        self.assertRaises(TimeoutError,api.pump,io.BytesIO(b"a"),1,out.write,time.monotonic()-1)
+
+    def test_sample_failure_releases_slots(self):
+        from unittest.mock import Mock
+        req=Mock()
+        req.client_address=("10.77.0.2",0)
+        req.connection.getsockname.return_value=("10.77.0.1",0)
+        req.headers={}
+        slots=api.threading.BoundedSemaphore(1)
+        with patch.object(api,"sample_allowed",return_value=True),patch.object(api,"SAMPLE_SLOTS",slots),patch.object(api.http.client,"HTTPSConnection",side_effect=TimeoutError()):
+            for _ in range(3):
+                self.assertRaises(TimeoutError,api.API.sample,req,False)
+            self.assertTrue(slots.acquire(False))
+            api.API.sample(req,False)
+            req.output.assert_called_once_with(b"{}",503)
+            slots.release()
+
+    def test_upload_mirrors_only_size(self):
+        from unittest.mock import Mock
+        req=Mock()
+        req.client_address=("10.77.0.2",0)
+        req.connection.getsockname.return_value=("10.77.0.1",0)
+        req.headers.get.return_value=None
+        req.headers.get_all.return_value=[str(api.SAMPLE_UP)]
+        req.rfile=io.BytesIO(b"Z"*api.SAMPLE_UP)
+        with patch.object(api,"sample_allowed",return_value=True),patch.object(api.http.client,"HTTPSConnection") as https:
+            conn=https.return_value
+            response=conn.getresponse.return_value.__enter__.return_value
+            response.status=200
+            response.read.return_value=b""
+            api.API.sample(req,True)
+            https.assert_called_once_with(api.SAMPLE_HOST,timeout=2)
+            self.assertEqual(b"".join(x.args[0] for x in conn.send.call_args_list),bytes(api.SAMPLE_UP))
+            self.assertFalse(any("Authorization" in str(x) for x in conn.putheader.call_args_list))
+
     def test_auth(self):
         self.assertRaises(ValueError,api.receive,"wrong",dict(events=[self.row]))
         with closing(api.db()) as c, c:

@@ -412,61 +412,7 @@ class RecoveryTest {
  }
 }
 
-class SamplePolicyTest {
- @Test fun defaultDoesNotGenerateTraffic(){
-  val policy=SamplePolicy(false)
-  assertFalse(policy.request())
-  repeat(100){assertFalse(policy.tick(30,false))}
-  assertTrue(policy.request())
- }
- @Test fun autoWaitsForHealthyChecksAndRunsOnlyOnce(){
-  val policy=SamplePolicy(true)
-  repeat(3){assertFalse(policy.tick(29,false))}
-  assertTrue(policy.tick(29,false))
-  assertTrue(policy.request())
-  repeat(100){assertFalse(policy.tick(29,false))}
- }
- @Test fun manualConsumesAutomaticAttempt(){
-  val policy=SamplePolicy(true)
-  assertFalse(policy.tick(50,false))
-  assertTrue(policy.request())
-  repeat(12){assertFalse(policy.tick(25,false))}
- }
- @Test fun noRetryAfterLossOrSluggishResponse(){
-  for(restored in listOf(false,true)){
-   val policy=SamplePolicy(true)
-   repeat(3){assertFalse(policy.tick(30,false))}
-   assertFalse(policy.tick(if(restored)30 else 450,restored))
-   assertFalse(policy.request())
-   repeat(15){assertFalse(policy.tick(30,false))}
-   assertTrue(policy.request())
-  }
- }
- @Test fun slowProbeCancelsLoadBeforeBackupAndBlocksManualRace()=runBlocking{
-  val policy=SamplePolicy(true)
-  policy.tick(25,false)
-  var calls=0
-  val cancelled=CompletableDeferred<Unit>()
-  val load=launch(start=CoroutineStart.UNDISPATCHED){
-   try{awaitCancellation()}finally{cancelled.complete(Unit)}
-  }
-  assertTrue(withTimeout(2000){
-   probeLink(10,slow={
-    policy.suspendSampling()
-    load.cancel()
-    assertFalse(policy.request())
-   }){
-    if(++calls==1)awaitCancellation()
-    assertFalse(policy.request())
-    cancelled.await()
-    true
-   }
-  })
-  assertFalse(policy.tick(500,false))
-  assertFalse(policy.request())
-  assertFalse(policy.tick(15,false))
-  assertTrue(policy.request())
- }
+class StartupTest {
  @Test fun noConcurrentTransfersAcrossSessions()=runBlocking{
   val entered=CompletableDeferred<Unit>()
   val job=launch{
@@ -494,40 +440,132 @@ class SamplePolicyTest {
   withTimeout(3000){entered.await();job.cancelAndJoin()}
   assertEquals(0L,closed.count)
  }
- @Test fun congestionCannotPostponeBlockingInAnyMode()=runBlocking{
-  for(mode in 0..2){
-   val routes=Routes(mode,setOf("selected"),"self")
-   val policy=SamplePolicy(true)
-   val events=mutableListOf<String>()
-   var active=false
-   var recovered=false
-   val job=launch{
-    superviseLink(routes.split,{events+="guard"},{events+=if(it)"split" else "full"},{
-     if(!active)true else probeLink(5,slow={policy.suspendSampling();events+="cancel"}){
-      if(events.last()=="cancel")awaitCancellation()
-      delay(40)
-      throw SocketTimeoutException()
-     }
-    },{_,e->
-     assertTrue(e is SocketTimeoutException)
-     assertEquals(listOf("cancel","guard"),events.takeLast(2))
-     active=false
-     recovered=true
-     events+="lost"
-    },{
-     if(recovered){
-      assertFalse(policy.tick(20,true))
-      events+="restored"
-      currentCoroutineContext().cancel()
-     }else{
-      policy.tick(20,false)
-      active=true
-     }
-    },{yield()})
+ private class End:Exception()
+ @Test fun captureRulesDoNotAllowInternetDuringMeasurement(){
+  assertEquals("10.77.0.1/32",allowedDestinations(true))
+  assertEquals("0.0.0.0/0, ::/0",allowedDestinations(false))
+ }
+ @Test fun searchPreservesOrderSelectionAndHandlesPackages(){
+  val list=listOf(AppEntry("org.chat","Чат"),AppEntry("org.notes","Мои заметки"))
+  assertEquals(1,selectedCount(list,setOf("org.chat","removed")))
+  assertEquals(0,selectedCount(list,setOf("removed")))
+  assertEquals(list,visibleApps(list,"  "))
+  assertEquals(list.take(1),visibleApps(list," ЧАТ "))
+  assertEquals(list.drop(1),visibleApps(list,"NoTeS"))
+  assertTrue(visibleApps(list,"нет").isEmpty())
+  assertEquals(2,list.size)
+ }
+ @Test fun orderedTransfersAndFreshHealthBeforeHandover()=runBlocking{
+  val steps=mutableListOf<String>()
+  val result=measureWindow({steps+="check";true},{
+   speedPair({true}){upload,_->
+    steps+=if(upload)"up" else "down"
+    123.0
    }
-   withTimeout(3000){job.join()}
-   assertEquals("restored",events.last())
-   assertEquals(1,events.count{it=="lost"})
+  },interval=2000)
+  assertTrue(result.healthy)
+  assertEquals(123.0,result.pair!!.up,0.0)
+  assertEquals(listOf("check","down","up","check"),steps)
+ }
+ @Test fun upstreamFailureKeepsVerifiedLink()=runBlocking{
+  for(e in listOf(SocketTimeoutException(),java.io.EOFException(),IllegalStateException())){
+   assertEquals(Preflight(true),measureWindow({true},{throw e}))
   }
+ }
+ @Test fun failedFinalProbeDiscardsEvenACompleteResult()=runBlocking{
+  var checks=0
+  val result=measureWindow({++checks==1},{SpeedResult(1.0,2.0,100)})
+  assertEquals(Preflight(false),result)
+ }
+ @Test fun healthLossAbortsPendingTransfer()=runBlocking{
+  var checks=0
+  val started=CompletableDeferred<Unit>()
+  val ended=CompletableDeferred<Unit>()
+  val result=measureWindow({
+   if(++checks==1)true else{started.await();false}
+  },{
+   started.complete(Unit)
+   try{awaitCancellation()}finally{ended.complete(Unit)}
+  },interval=15)
+  withTimeout(2000){ended.await()}
+  assertEquals(Preflight(false),result)
+ }
+ @Test fun blockedReadCannotHoldUpHandoverOrSaveLate()=runBlocking{
+  val started=CompletableDeferred<Unit>()
+  val release=CountDownLatch(1)
+  try{
+   val window=async{this@runBlocking.measureWindow({true},{
+    started.complete(Unit)
+    release.await(5,java.util.concurrent.TimeUnit.SECONDS)
+    SpeedResult(20.0,1.0,10)
+   },budget=350,interval=20)}
+   withTimeout(1500){started.await()}
+   assertEquals(Preflight(false),withTimeout(1500){window.await()})
+  }finally{release.countDown()}
+ }
+ @Test fun startupAndRecoveryMatrixAcrossThreeModes()=runBlocking{
+  for(mode in 0..2)for(fault in listOf("none","open","http","timeout","offline","split")){
+   val split=Routes(mode,setOf("app"),"self").split
+   var samples=0
+   var connected=false
+   var recovered=false
+   var failSplit=fault=="split" && split
+   val steps=mutableListOf<String>()
+   val owner=this
+   try{
+    withTimeout(3000){
+     superviseLink(split,{steps+="guard"},{part->
+      steps+=if(part)"partial" else "full"
+      if(part && failSplit){failSplit=false;error("test")}
+     },{
+      steps+="verify"
+      if(connected){connected=false;recovered=true;false}else true
+     },{_,_->
+      assertEquals("guard",steps.last())
+      steps+="lost"
+     },{
+      assertEquals("verify",steps.last())
+      assertEquals(if(split)"partial" else "full",steps.last{it=="partial"||it=="full"})
+      if(recovered)throw End()
+      connected=true
+      steps+="on"
+     },{check(steps.size<35);yield()},prepare={
+      assertEquals(listOf("guard"),steps)
+      samples++
+      steps+="measure"
+      if(fault=="open")error("test")
+      val outcome=owner.measureWindow({fault!="offline"},{
+       when(fault){
+        "http"->throw SocketTimeoutException()
+        "timeout"->awaitCancellation()
+        else->SpeedResult(22.0,1.0,5)
+       }
+      },budget=100,interval=20)
+      if(fault in listOf("http","timeout","offline"))assertNull(outcome.pair)
+      else assertNotNull(outcome.pair)
+      outcome.healthy
+     })
+    }
+   }catch(_:End){}
+   assertEquals(1,samples)
+   assertTrue(recovered)
+   assertTrue("lost" in steps)
+   assertEquals(if(fault in listOf("open","offline","timeout"))"guard" else if(split)"partial" else "full",steps[2])
+  }
+ }
+ @Test fun manualStopDuringPreflightNeverOpensWorkingTunnel()=runBlocking{
+  val entered=CompletableDeferred<Unit>()
+  val stopped=CompletableDeferred<Unit>()
+  val owner=this
+  val job=launch{
+   superviseLink(true,{},{fail()},{fail();true},{_,_->fail()},{fail()},prepare={
+    owner.measureWindow({true},{
+     entered.complete(Unit)
+     try{awaitCancellation()}finally{stopped.complete(Unit)}
+    }).healthy
+   })
+  }
+  withTimeout(2000){entered.await();job.cancelAndJoin();stopped.await()}
+  assertTrue(job.isCancelled)
  }
 }

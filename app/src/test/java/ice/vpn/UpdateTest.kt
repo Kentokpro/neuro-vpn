@@ -131,7 +131,7 @@ class InstallerTest {
 
 class UpgradeTest {
  @Test fun directUpgradePaths()=runBlocking{
-  for((before,after) in listOf(11L to 13L,11L to 14L,13L to 14L))for(on in listOf(false,true)){
+  for((before,after) in listOf(11L to 13L,11L to 14L,13L to 14L,14L to 15L,13L to 15L))for(on in listOf(false,true)){
    var vpn=on
    val steps=mutableListOf<String>()
    assertTrue(runPipeline({

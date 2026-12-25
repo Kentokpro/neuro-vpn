@@ -16,7 +16,7 @@ internal fun Context.routes()=Routes(p.getInt("mode",0),p.getStringSet("apps",em
 internal enum class Event {
  APP, THEME, MODE, SELECTION, EMPTY, START, STOP, GUARD, FULL, SPLIT,
  PROBE, SPLIT_PROBE, ON, RESTORED, REVOKED, ERROR, OFF, SPEED,
- PATH_NONE, PATH_UNVERIFIED, PATH_VALIDATED, PATH_UNKNOWN, SPEED_BUSY, PROBE_RESCUED
+ PATH_NONE, PATH_UNVERIFIED, PATH_VALIDATED, PATH_UNKNOWN, SPEED_BUSY, PROBE_RESCUED, SAMPLE_OK, SAMPLE_SKIP
 }
 
 // Snapshot only. Never bind a probe to a non-VPN network or save its identity.

@@ -137,9 +137,19 @@ internal suspend fun awaitFullNetwork(visible:()->Boolean, wait:suspend (Long)->
 internal suspend fun superviseLink(
  split:Boolean, block:suspend ()->Unit, open:suspend (Boolean)->Unit,
  probe:suspend ()->Boolean, lost:(Boolean,Exception?)->Unit, online:suspend ()->Unit,
- pause:suspend (Long)->Unit={delay(it)}
+ pause:suspend (Long)->Unit={delay(it)},
+ prepare:(suspend ()->Boolean)?=null
 ){
  block()
+ // The optional isolated stage is consumed once, even on failure. Only a
+ // fresh gateway response permits a handover directly to the split profile.
+ var initialSplit=false
+ if(prepare!=null){
+  val verified=try{prepare()}catch(e:CancellationException){throw e}catch(_:Exception){false}
+  currentCoroutineContext().ensureActive()
+  if(!verified)block()
+  initialSplit=verified && split
+ }
  var ready=false
  var partial=false
  var misses=0
@@ -149,9 +159,11 @@ internal suspend fun superviseLink(
   var failure:Exception?=null
   val success=try{
    if(!ready){
-    open(false)
+    partial=initialSplit
+    initialSplit=false
+    open(partial)
     ready=true
-    pause(200)
+    pause(if(partial)350 else 200)
    }
    if(!probe())false
    else if(split && !partial){
