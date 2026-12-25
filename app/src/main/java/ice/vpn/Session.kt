@@ -60,6 +60,24 @@ internal suspend fun <T> CoroutineScope.readAsync(read:()->T):T{
  return try{pending.await()}finally{pending.cancel()}
 }
 
+// One round per network and probe attempt. A verified reply can reach the
+// socket before the deadline but its coroutine may resume after a timeout.
+// Publish from the reader itself, never from a delayed UI continuation.
+internal class ProbeRound(private val clock:()->Long){
+ private val start=java.util.concurrent.atomic.AtomicLong(-1)
+ private val accepted=java.util.concurrent.atomic.AtomicBoolean(false)
+ fun begin(now:Long){start.compareAndSet(-1,now)}
+ fun reply(ok:Boolean):Boolean{
+  if(!ok)return false
+  val t=clock()
+  val since=start.get()
+  if(since<0 || t-since !in 0L until 1500L)return false
+  accepted.set(true)
+  return true
+ }
+ fun confirmed()=accepted.get()
+}
+
 // Race a second tunnel-bound request only while the original is still pending.
 // A failed primary is final. No retry window during which excluded apps can
 // keep bypassing the tunnel after a detected failure.
@@ -94,7 +112,7 @@ internal suspend fun probeLink(
 internal suspend fun verifyPath(
  fullOnline:Boolean, current:()->Boolean, rescued:()->Unit,
  primary:suspend ()->Boolean, fallback:suspend ()->Boolean,
- confirm:suspend ()->Boolean, fallbackDelay:Long=600
+ confirm:suspend ()->Boolean, fallbackDelay:Long=180, round:ProbeRound?=null
 ):Boolean=supervisorScope{
  if(!current())return@supervisorScope false
  val main=async{primary()}
@@ -117,12 +135,32 @@ internal suspend fun verifyPath(
  }catch(e:java.net.SocketTimeoutException){
   // All routes are still captured by the same full tunnel. No retry
   // on a route change, during startup, or with any per-app exclusions.
-  if(!fullOnline || !current())throw e
-  if(withTimeoutOrNull(500L){confirm()}!=true)throw e
+  currentCoroutineContext().ensureActive()
+  if(!current())throw e
+  if(round?.confirmed()!=true){
+   if(!fullOnline || withTimeoutOrNull(500L){confirm()}!=true)throw e
+  }
   rescued()
   true
  }
  ok && current()
+}
+
+// A first handshake may need a retransmission. Only a new interface
+// capturing ALL apps gets this window. A working or split VPN never does.
+internal suspend fun verifyStartup(
+ freshFull:Boolean, current:()->Boolean, retry:()->Unit,
+ check:suspend ()->Boolean
+):Boolean{
+ repeat(if(freshFull)4 else 1){i->
+  if(!current())return false
+  try{return check() && current()}
+  catch(e:java.net.SocketTimeoutException){
+   if(!freshFull || i==3 || !current())throw e
+   if(i==0)retry()
+  }
+ }
+ return false
 }
 
 // Only wait for Android to publish a new full VPN, never an established

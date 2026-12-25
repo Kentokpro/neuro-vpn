@@ -88,7 +88,7 @@ class Ice:VpnService(){
    .setSmallIcon(R.drawable.flake).setContentIntent(openApp()).setOngoing(alert==null)
    .setContentTitle("neuro-vpn · "+v.state.label)
    .setContentText(alert?:if(Live.up)"↓ ${v.down.f()}  ↑ ${v.out.f()} Мбит/с · ${v.ms} мс" else "Проверка соединения")
-   .apply{if(Live.enabled&&!Live.busy)addAction(Notification.Action.Builder(null,"Отключить",PendingIntent.getForegroundService(this@Ice,0,command(false),PendingIntent.FLAG_IMMUTABLE)).build())}
+   .apply{if(Live.enabled&&Live.state!=Phase.STOP)addAction(Notification.Action.Builder(null,"Отключить",PendingIntent.getForegroundService(this@Ice,0,command(false),PendingIntent.FLAG_IMMUTABLE)).build())}
    .build()
  }
  private fun state(next:Phase,alert:String?=null){
@@ -116,6 +116,7 @@ class Ice:VpnService(){
   var latency=0L
   var stage=Event.GUARD
   var lastRescue:Long?=null
+  var stalled=false
   val cm=getSystemService(ConnectivityManager::class.java)
   try{
    superviseLink(routes.split,prepare={
@@ -123,7 +124,7 @@ class Ice:VpnService(){
      withContext(Dispatchers.IO){t.open(false,measuring=true)}
      preflight()
     }catch(e:CancellationException){throw e}
-    catch(_:Exception){Preflight(false)}
+    catch(e:Exception){record(Event.SAMPLE_LINK,e);Preflight(false)}
     currentCoroutineContext().ensureActive()
     val saved=checked.pair?.let{result->runCatching{p.saveSpeed(result)}.isSuccess}==true
     record(if(saved)Event.SAMPLE_OK else Event.SAMPLE_SKIP)
@@ -136,7 +137,8 @@ class Ice:VpnService(){
     last=0L to 0L
     stamp=elapsedRealtime()
    },probe={
-    if(stage==Event.FULL)awaitFullNetwork({
+    val firstFull=stage==Event.FULL
+    if(firstFull)awaitFullNetwork({
      cm.activeNetwork?.let{cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}==true
     },{delay(it)})
     stage=if(stage==Event.SPLIT || stage==Event.SPLIT_PROBE)Event.SPLIT_PROBE else Event.PROBE
@@ -144,18 +146,30 @@ class Ice:VpnService(){
     val net=cm.activeNetwork
     fun currentVpn()=net!=null && net==cm.activeNetwork &&
      cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true
+    stalled=false
     var rescued=false
-    val ok=net!=null && run{
-     suspend fun udp(budget:Int):Boolean{
+    val ok=try{net!=null && run{
+     suspend fun udp(budget:Int,round:ProbeRound?=null):Boolean{
       val attempt=currentCoroutineContext()
       return scope.readAsync{
-       currentVpn() && tunnelCheck(net,budget){attempt.ensureActive()}
+       currentVpn() && tunnelCheck(net,budget,round){attempt.ensureActive()}
       }
      }
-     verifyPath(fullOnline=Live.up && !routes.split,current=::currentVpn,rescued={rescued=true},
-      primary={probeLink(rescued={rescued=true}){udp(1500)}},
-      fallback={scope.readAsync{currentVpn() && tunnelHttps(net)}},
-      confirm={udp(450)})
+     val fullOnline=Live.up && !routes.split
+     // A busy UI must not delay the backup probes.
+     withContext(Dispatchers.Default){
+      verifyStartup(firstFull,::currentVpn,{record(Event.BOOT_RETRY)}){
+       val round=ProbeRound(::elapsedRealtime)
+       verifyPath(fullOnline=fullOnline,current=::currentVpn,rescued={rescued=true},
+        primary={probeLink(rescued={rescued=true}){udp(1500,round)}},
+        fallback={scope.readAsync{currentVpn() && round.reply(tunnelHttps(net))}},
+        confirm={udp(450)},round=round)
+      }
+     }
+    }
+    }catch(e:java.net.SocketTimeoutException){
+     stalled=!firstFull && elapsedRealtime()-begin>2400
+     throw e
     }
     if(ok && rescued && (lastRescue?.let{begin-it>=60000}?:true)){
      lastRescue=begin
@@ -168,6 +182,7 @@ class Ice:VpnService(){
     if(Live.state!=Phase.LOST){
      state(Phase.LOST,"Интернет заблокирован. Восстанавливаем VPN")
      record(stage,error)
+     if(stalled)record(Event.PROBE_STALL)
      record(pathSnapshot())
     }
    },online={
@@ -215,22 +230,37 @@ class Ice:VpnService(){
  }
  private suspend fun preflight():Preflight{
   var bound:android.net.Network?=null
+  var initial=true
+  val phase=java.util.concurrent.atomic.AtomicReference(Event.SAMPLE_LINK)
   return scope.measureWindow(health={
-   if(bound==null){
+   if(initial){
     delay(150)
     awaitFullNetwork({activeVpn()!=null},{delay(it)})
     bound=activeVpn()
    }
-   val net=bound
-   val attempt=currentCoroutineContext()
-   net!=null && net==activeVpn() && scope.readAsync{
-    tunnelCheck(net,850){attempt.ensureActive()}
-   } && net==activeVpn()
+   val net=bound ?: return@measureWindow false
+   fun current()=net==activeVpn()
+   val fresh=initial
+   initial=false
+   if(!fresh)phase.set(Event.SAMPLE_CHECK)
+   verifyStartup(fresh,::current,{record(Event.BOOT_RETRY)}){
+    val attempt=currentCoroutineContext()
+    val round=ProbeRound(::elapsedRealtime)
+    verifyPath(false,::current,{},
+     primary={scope.readAsync{tunnelCheck(net,1500,round){attempt.ensureActive()}}},
+     fallback={scope.readAsync{current() && round.reply(tunnelHttps(net))}},confirm={false},round=round)
+   }
   },transfer={
    val net=checkNotNull(bound)
    val credential=device().getString("token")
-   speedPair({net==activeVpn()}){upload,_->sample(net,upload,credential)}
-  })
+   speedPair({net==activeVpn()}){upload,_->
+    phase.set(if(upload)Event.SAMPLE_UP else Event.SAMPLE_DOWN)
+    sample(net,upload,credential)
+   }
+  },failure={error->
+   record(phase.get(),error)
+   if(error is TimeoutCancellationException)record(Event.SAMPLE_BUDGET,error)
+  },busy={record(Event.SPEED_BUSY)},during={bound!=null && bound==activeVpn()})
  }
  override fun onRevoke(){scope.launch{record(Event.REVOKED);p.edit().putBoolean("wanted",false).apply();gate.request(false,lastId){}}}
  override fun onDestroy(){

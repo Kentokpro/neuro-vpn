@@ -22,8 +22,8 @@ android {
   applicationId="app.neurovpn.client"
   minSdk=29
   targetSdk=35
-  versionCode=15
-  versionName="1.1.13"
+  versionCode=16
+  versionName="1.1.14"
   buildConfigField("int","WG_PORT",wgPort.toString())
   buildConfigField("int","API_PORT",apiPort.toString())
   buildConfigField("String","HOST","\""+requireNotNull(System.getenv("ICE_HOST"))+"\"")

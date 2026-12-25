@@ -15,6 +15,8 @@ internal class Tunnel(private val service:VpnService,private val routes:Routes) 
  private var guard:ParcelFileDescriptor?=null
  private val keys=service.device()
  private val ip=keys.getString("ip")
+ // Do not request a startup keepalive before protect(). The in-tunnel
+ // heartbeat supplies regular traffic even when applications are idle.
  private fun config(measuring:Boolean)=Config.parse("""
  [Interface]
  Address = $ip/32
@@ -23,7 +25,6 @@ internal class Tunnel(private val service:VpnService,private val routes:Routes) 
  PublicKey = ${keys.getString("server")}
  Endpoint = ${BuildConfig.HOST}:${BuildConfig.WG_PORT}
  AllowedIPs = ${allowedDestinations(measuring)}
- PersistentKeepalive = 20
  """.trimIndent().byteInputStream()).toWgUserspaceString()
  private fun native(name:String,vararg args:Any):Any? {
   val method=GoBackend::class.java.declaredMethods.single {it.name==name}

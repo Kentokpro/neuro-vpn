@@ -12,24 +12,27 @@ private val random=SecureRandom()
 
 // The socket is bound to the selected VPN before connect. There is no direct
 // fallback. WireGuard authenticates the peer; the nonce correlates one response.
-internal fun tunnelCheck(network:Network,budget:Int=1500,ensureActive:()->Unit):Boolean =
+internal fun tunnelCheck(network:Network,budget:Int=1500,round:ProbeRound?=null,ensureActive:()->Unit):Boolean =
  checkDatagram(InetSocketAddress("10.77.0.1",BuildConfig.API_PORT),
-  {network.bindSocket(it)}, {SystemClock.elapsedRealtime()},budget,ensureActive)
+  {network.bindSocket(it)}, {SystemClock.elapsedRealtime()},budget,round,ensureActive)
 
 internal fun checkDatagram(target:InetSocketAddress,bind:(DatagramSocket)->Unit,
- clock:()->Long,budget:Int=1500,ensureActive:()->Unit={}):Boolean {
+ clock:()->Long,budget:Int=1500,round:ProbeRound?=null,ensureActive:()->Unit={}):Boolean {
  val nonce=ByteArray(16).also{random.nextBytes(it)}
  val request="NVQ1".toByteArray()+nonce
  val expected="NVA1".toByteArray()+nonce
  val buffer=ByteArray(expected.size+1)
  val start=clock()
+ round?.begin(start)
  DatagramSocket().use{socket->
   bind(socket)
   socket.connect(target)
   val packet=DatagramPacket(request,request.size,target)
-  // Retransmit once within the same deadline. A separate racing request starts
-  // at 450 ms, so the four sends are spaced out even if one direction stalls.
-  for(limit in intArrayOf(budget*3/5,budget)){
+  // A second socket follows at 450 ms. Stagger sends inside the original
+  // deadline, so losing a short burst does not mean losing the tunnel.
+  // A final resend on the primary socket does not depend on the spare
+  // socket getting scheduled on time. Never move the absolute deadline.
+  for(limit in intArrayOf(budget/4,budget*3/5,budget*21/25,budget)){
    if(clock()-start>=limit)continue
    ensureActive()
    socket.send(packet)
@@ -40,7 +43,7 @@ internal fun checkDatagram(target:InetSocketAddress,bind:(DatagramSocket)->Unit,
     val reply=DatagramPacket(buffer,buffer.size)
     try{socket.receive(reply)}catch(_:SocketTimeoutException){break}
     if(clock()-start>=budget)throw SocketTimeoutException()
-    if(reply.length==expected.size && expected.indices.all{buffer[it]==expected[it]})return true
+    if(reply.length==expected.size && expected.indices.all{buffer[it]==expected[it]})return round?.reply(true)?:true
    }
   }
   throw SocketTimeoutException()

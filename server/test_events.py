@@ -64,6 +64,28 @@ class Events(unittest.TestCase):
         api.receive("client",dict(events=batch))
         self.assertEqual(self.count(),2)
 
+    def test_measurement_stages(self):
+        names="BOOT_RETRY SAMPLE_LINK SAMPLE_DOWN SAMPLE_UP SAMPLE_CHECK SAMPLE_BUDGET PROBE_STALL".split()
+        batch=[[self.now,name,"TIMEOUT",16,35,2,2] for name in names]
+        api.receive("client",dict(events=batch))
+        self.assertEqual(self.count(),len(names))
+
+    def test_fixed_upload_bounds(self):
+        from email.message import Message
+        for n in range(2,65):
+            h=Message()
+            h["Content-Length"]=str(n*65536)
+            self.assertEqual(api.upload_size(h,True),n*65536)
+            self.assertEqual(api.upload_size(h,False),131072 if n==2 else None)
+        for value in ("0","131071","0131072","-131072","garbage","4194305","4259840","９"*5):
+            h=Message()
+            h["Content-Length"]=value
+            self.assertIsNone(api.upload_size(h,True))
+        h=Message()
+        self.assertIsNone(api.upload_size(h,True))
+        for _ in range(2):h["Content-Length"]="131072"
+        self.assertIsNone(api.upload_size(h,True))
+
     def test_sample_limits(self):
         out=io.BytesIO()
         api.pump(io.BytesIO(b"abcdefgh"),4,out.write,time.monotonic()+1)
