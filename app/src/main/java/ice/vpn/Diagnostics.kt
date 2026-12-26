@@ -17,7 +17,8 @@ internal enum class Event {
  APP, THEME, MODE, SELECTION, EMPTY, START, STOP, GUARD, FULL, SPLIT,
  PROBE, SPLIT_PROBE, ON, RESTORED, REVOKED, ERROR, OFF, SPEED,
  PATH_NONE, PATH_UNVERIFIED, PATH_VALIDATED, PATH_UNKNOWN, SPEED_BUSY, PROBE_RESCUED, SAMPLE_OK, SAMPLE_SKIP,
- BOOT_RETRY, SAMPLE_LINK, SAMPLE_DOWN, SAMPLE_UP, SAMPLE_CHECK, SAMPLE_BUDGET, PROBE_STALL
+ BOOT_RETRY, SAMPLE_LINK, SAMPLE_DOWN, SAMPLE_UP, SAMPLE_CHECK, SAMPLE_BUDGET, PROBE_STALL,
+ NET_EDGE, NET_ON, NET_FAIL, NET_RETRY, NET_TICK, NET_RESCUE, NET_SAMPLE, NET_END
 }
 
 // Snapshot only. Never bind a probe to a non-VPN network or save its identity.
@@ -51,10 +52,19 @@ internal fun problem(e:Exception?)=when(e){
 }
 
 internal const val RETENTION=30L*86400000
+private val ambient=setOf("NET_EDGE","NET_TICK","NET_RETRY")
 internal fun pending(rows:JSONArray,now:Long):JSONArray{
  val result=JSONArray()
- for(i in (rows.length()-512).coerceAtLeast(0) until rows.length()){
+ // Keep space for connection failures if the phone is offline and flapping.
+ val cutoff=(rows.length()-512).coerceAtLeast(0)
+ var limit=128
+ var keepFrom=cutoff
+ for(i in rows.length()-1 downTo cutoff){
+  if(rows.optJSONArray(i)?.optString(1) in ambient && --limit<0){keepFrom=i+1;break}
+ }
+ for(i in cutoff until rows.length()){
   val row=rows.optJSONArray(i)?:continue
+  if(i<keepFrom && row.optString(1) in ambient)continue
   if(row.optLong(0)>now-RETENTION && row.optLong(0)<=now+60000)result.put(row)
  }
  return result
@@ -100,7 +110,7 @@ private object Journal{
       if(rows.length()==0)return@launch
       if(!Live.up && !Live.state.canEdit)return@launch
       val batch=JSONArray()
-      for(i in 0 until minOf(rows.length(),32))batch.put(rows.getJSONArray(i))
+      for(i in 0 until minOf(rows.length(),16))batch.put(rows.getJSONArray(i))
       val sent=withContext(Dispatchers.IO){
        val token=c.device().getString("token")
        String(api("events",JSONObject().put("events",batch),token))=="ok"
@@ -122,11 +132,12 @@ private object Journal{
  }
 }
 
-internal fun Context.record(event:Event,error:Exception?=null){
+internal fun Context.record(event:Event,error:Exception?=null,network:NetRow?=null,stamp:Long=System.currentTimeMillis()){
  runCatching{
-  val row=JSONArray().put(System.currentTimeMillis()).put(event.name).put(problem(error))
+  val row=JSONArray().put(stamp).put(event.name).put(problem(error))
    .put(BuildConfig.VERSION_CODE).put(android.os.Build.VERSION.SDK_INT)
    .put(p.getInt("mode",0)).put(p.getInt("theme",2))
+  if(network!=null)row.put(JSONArray(network.fields()))
   Journal.append(applicationContext,row)
  }
 }

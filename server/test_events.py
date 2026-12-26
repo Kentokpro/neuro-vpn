@@ -47,6 +47,49 @@ class Events(unittest.TestCase):
     def count(self):
         with closing(api.events_db()) as c:
             return c.execute("SELECT count(*) FROM events").fetchone()[0]
+    def network(self):
+        return [self.now,"NET_FAIL","NONE",17,35,1,2,[2,1,0,1,3,1,8,9,1750,0,1500,2,2,8,4]]
+
+    def test_network_batch(self):
+        for mode in range(3):
+            batch=[self.row]+[[self.now+mode-3,e,"NONE",17,35,mode,2,self.network()[7]]
+                              for e in api.NETWORK_EVENTS]
+            for _ in range(2):api.receive("client",dict(events=batch))
+        self.assertEqual(self.count(),1)
+        with closing(api.events_db()) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM networks").fetchone()[0],3*len(api.NETWORK_EVENTS))
+        api.prune(self.now+api.RETENTION)
+        with closing(api.events_db()) as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM networks").fetchone()[0],0)
+
+    def test_strict_network_fields(self):
+        for i,cap in enumerate(api.NET_LIMITS):
+            for bad in (-1,cap+1,False,"name",[],None):
+                record=self.network()
+                record[7][i]=bad
+                self.assertRaises(ValueError,api.receive,"client",dict(events=[self.row,record]))
+        for i,x in [(1,"APP"),(2,"TIMEOUT"),(3,16),(7,[]),(7,"network")]:
+            record=self.network()
+            record[i]=x
+            self.assertRaises(ValueError,api.receive,"client",dict(events=[record]))
+        self.assertRaises(ValueError,api.receive,"client",dict(events=[self.network()[:7]]))
+        self.assertRaises(ValueError,api.receive,"wrong",dict(events=[self.network()]))
+        self.assertEqual(self.count(),0)
+
+    def test_gateway_rollup(self):
+        with patch("control.time.time",return_value=100):
+            api.count_health("10.77.0.2",True)
+            api.count_health("10.77.0.1",True)
+            api.count_health("localhost",True)
+            api.flush_health()
+            api.count_health("10.77.0.2",False)
+            api.flush_health()
+        with closing(api.events_db()) as c:
+            self.assertEqual(list(c.execute("SELECT * FROM gateway")),[(2,100000,2,1)])
+        api.prune(100000+api.RETENTION)
+        with closing(api.events_db()) as c:
+            self.assertEqual(list(c.execute("SELECT * FROM gateway")),[])
+
     def test_sample_auth_and_binding(self):
         token="a"*43
         with closing(api.db()) as c, c:

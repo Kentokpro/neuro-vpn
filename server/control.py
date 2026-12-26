@@ -36,6 +36,8 @@ def activate(key,code,auth):
 
 # Separate store: no request bodies, tokens, addresses or exception messages.
 EVENTS=set("APP THEME MODE SELECTION EMPTY START STOP GUARD FULL SPLIT PROBE SPLIT_PROBE ON RESTORED REVOKED ERROR OFF SPEED PATH_NONE PATH_UNVERIFIED PATH_VALIDATED PATH_UNKNOWN SPEED_BUSY PROBE_RESCUED SAMPLE_OK SAMPLE_SKIP BOOT_RETRY SAMPLE_LINK SAMPLE_DOWN SAMPLE_UP SAMPLE_CHECK SAMPLE_BUDGET PROBE_STALL".split())
+NETWORK_EVENTS=set("NET_EDGE NET_ON NET_FAIL NET_RETRY NET_TICK NET_RESCUE NET_SAMPLE NET_END".split())
+NET_LIMITS=(5,5,5,3,4,1,1023,15,86400000,86400000,86400000,86400000,3,255,4)
 PROBLEMS=set("NONE EMPTY TIMEOUT TLS CONNECT IO PERMISSION STATE INPUT NATIVE OTHER".split())
 RETENTION=30*86400000
 
@@ -46,17 +48,61 @@ def events_db():
         device INTEGER, stamp INTEGER, event TEXT, problem TEXT, version INTEGER,
         sdk INTEGER, mode INTEGER, theme INTEGER,
         PRIMARY KEY(device,stamp,event,problem,version,sdk,mode,theme)) WITHOUT ROWID""")
+    c.execute("""CREATE TABLE IF NOT EXISTS networks(
+        device INTEGER, stamp INTEGER, event TEXT, version INTEGER, mode INTEGER,
+        wifi INTEGER, cell INTEGER, other INTEGER, preferred INTEGER, level INTEGER,
+        observed INTEGER, flags INTEGER, power INTEGER, duration INTEGER, asleep INTEGER,
+        gap INTEGER, gap_sleep INTEGER, status INTEGER, attempts INTEGER, vpn INTEGER,
+        PRIMARY KEY(device,stamp,event)) WITHOUT ROWID""")
+    c.execute("""CREATE TABLE IF NOT EXISTS gateway(
+        device INTEGER, bucket INTEGER, received INTEGER, replied INTEGER,
+        PRIMARY KEY(device,bucket)) WITHOUT ROWID""")
+    c.execute("CREATE INDEX IF NOT EXISTS gateway_time ON gateway(bucket)")
     return c
 
 def prune(now):
     with closing(events_db()) as c, c:
         c.execute("DELETE FROM events WHERE stamp<=?",(now-RETENTION,))
+        c.execute("DELETE FROM networks WHERE stamp<=?",(now-RETENTION,))
+        c.execute("DELETE FROM gateway WHERE bucket<=?",(now-RETENTION,))
+
+# Aggregate valid requests received on wg0. The private peer suffix maps
+# to the device row. No addresses, nonces or per-packet records are saved.
+_guard=threading.Lock()
+_counts={}
+
+def count_health(address,replied):
+    prefix,_,suffix=address.rpartition(".")
+    if prefix!="10.77.0" or not suffix.isdecimal() or not 2<=int(suffix)<=254:return
+    key=(int(suffix),int(time.time())//10*10000)
+    with _guard:
+        if len(_counts)>=2048 and key not in _counts:return
+        pair=_counts.setdefault(key,[0,0])
+        pair[0]+=1
+        pair[1]+=int(replied)
+
+def flush_health():
+    global _counts
+    with _guard:
+        batch,_counts=_counts,{}
+    if not batch:return
+    # Lossy by design on database errors. Never hold the UDP thread on I/O.
+    with closing(events_db()) as c, c:
+        c.executemany("""INSERT INTO gateway VALUES(?,?,?,?)
+            ON CONFLICT(device,bucket) DO UPDATE SET
+            received=received+excluded.received, replied=replied+excluded.replied""",
+            ((n,t,a,b) for (n,t),(a,b) in batch.items()))
 
 def housekeeping():
+    tick=0
     while True:
-        try: prune(int(time.time()*1000))
+        try: flush_health()
         except sqlite3.Error: pass
-        time.sleep(60)
+        if tick==0:
+            try: prune(int(time.time()*1000))
+            except sqlite3.Error: pass
+        tick=(tick+1)%6
+        time.sleep(10)
 
 def receive(auth,body):
     with closing(db()) as c:
@@ -66,16 +112,28 @@ def receive(auth,body):
     if type(items)!=list or not 1<=len(items)<=32: raise ValueError()
     now=int(time.time()*1000)
     batch=[]
+    networks=[]
     for item in items:
-        if type(item)!=list or len(item)!=7: raise ValueError()
-        stamp,event,problem,version,sdk,mode,theme=item
+        if type(item)!=list or len(item) not in (7,8): raise ValueError()
+        stamp,event,problem,version,sdk,mode,theme=item[:7]
         if not all(type(v)==int for v in (stamp,version,sdk,mode,theme)): raise ValueError()
-        if event not in EVENTS or problem not in PROBLEMS: raise ValueError()
+        if type(event)!=str or type(problem)!=str: raise ValueError()
+        if len(item)==8:
+            if event not in NETWORK_EVENTS or problem!="NONE" or version<17: raise ValueError()
+            values=item[7]
+            if type(values)!=list or len(values)!=len(NET_LIMITS): raise ValueError()
+            if any(type(x)!=int or not 0<=x<=cap for x,cap in zip(values,NET_LIMITS)): raise ValueError()
+            if values[9]>values[8] or values[11]>values[10]: raise ValueError()
+        elif event not in EVENTS or problem not in PROBLEMS: raise ValueError()
         if not (1<=version<=100000 and 29<=sdk<=100 and 0<=mode<=2 and 0<=theme<=19): raise ValueError()
         if stamp<=now-RETENTION or stamp>now+60000: continue
+        if len(item)==8:
+            networks.append((row[0],min(now,stamp),event,version,mode,*values))
+            continue
         batch.append((row[0],min(now,stamp),event,problem,version,sdk,mode,theme))
     with closing(events_db()) as c, c:
         c.executemany("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?,?)",batch)
+        c.executemany("INSERT OR IGNORE INTO networks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",networks)
 
 # Streaming relay, fixed destination and sizes, no user-controlled URL,
 # forwarded headers, credentials, stored payloads or automatic redirects.
@@ -251,7 +309,9 @@ def health_loop(sock):
             packet,peer=sock.recvfrom(21)
             response=health_reply(packet)
             if response is not None:
-                sock.sendto(response,peer)
+                replied=False
+                try: replied=sock.sendto(response,peer)==len(response)
+                finally: count_health(peer[0],replied)
         except OSError:
             time.sleep(.05)
 

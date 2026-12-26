@@ -29,6 +29,7 @@
 !app/src/test/java/ice/vpn/SessionTest.kt
 !app/src/test/java/ice/vpn/HealthTest.kt
 !app/src/test/java/ice/vpn/LinkTest.kt
+!app/src/test/java/ice/vpn/NetworksTest.kt
 !server/test_events.py
 **/logs/
 **/diagnostics/

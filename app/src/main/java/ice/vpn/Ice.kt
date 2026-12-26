@@ -118,7 +118,9 @@ class Ice:VpnService(){
   var lastRescue:Long?=null
   var stalled=false
   val cm=getSystemService(ConnectivityManager::class.java)
+  val stats=NetworkJournal(applicationContext,cm)
   try{
+   stats.start()
    superviseLink(routes.split,prepare={
     val checked=try{
      withContext(Dispatchers.IO){t.open(false,measuring=true)}
@@ -128,10 +130,13 @@ class Ice:VpnService(){
     currentCoroutineContext().ensureActive()
     val saved=checked.pair?.let{result->runCatching{p.saveSpeed(result)}.isSuccess}==true
     record(if(saved)Event.SAMPLE_OK else Event.SAMPLE_SKIP)
+    if(!saved)stats.emit(Event.NET_SAMPLE)
     checked.healthy
    },block={
     withContext(Dispatchers.IO){t.block()}
    },open={split->
+    stalled=false
+    stats.reset()
     stage=if(split)Event.SPLIT else Event.FULL
     withContext(Dispatchers.IO){t.open(split)}
     last=0L to 0L
@@ -142,17 +147,23 @@ class Ice:VpnService(){
      cm.activeNetwork?.let{cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}==true
     },{delay(it)})
     stage=if(stage==Event.SPLIT || stage==Event.SPLIT_PROBE)Event.SPLIT_PROBE else Event.PROBE
+    val sends=stats.beginProbe()
     val begin=elapsedRealtime()
     val net=cm.activeNetwork
-    fun currentVpn()=net!=null && net==cm.activeNetwork &&
-     cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true
+    val observed=java.util.concurrent.atomic.AtomicReference(net)
+    fun currentVpn():Boolean{
+     val current=cm.activeNetwork
+     observed.set(current)
+     return net!=null && net==current &&
+      cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true
+    }
     stalled=false
     var rescued=false
     val ok=try{net!=null && run{
      suspend fun udp(budget:Int,round:ProbeRound?=null):Boolean{
       val attempt=currentCoroutineContext()
       return scope.readAsync{
-       currentVpn() && tunnelCheck(net,budget,round){attempt.ensureActive()}
+       currentVpn() && tunnelCheck(net,budget,round){attempt.ensureActive();sends.incrementAndGet()}
       }
      }
      val fullOnline=Live.up && !routes.split
@@ -170,10 +181,11 @@ class Ice:VpnService(){
     }catch(e:java.net.SocketTimeoutException){
      stalled=!firstFull && elapsedRealtime()-begin>2400
      throw e
-    }
+    }finally{stats.finishProbe(net,observed.get())}
     if(ok && rescued && (lastRescue?.let{begin-it>=60000}?:true)){
      lastRescue=begin
      record(Event.PROBE_RESCUED)
+     stats.online(false,true)
     }
     latency=elapsedRealtime()-begin
     ok
@@ -184,7 +196,8 @@ class Ice:VpnService(){
      record(stage,error)
      if(stalled)record(Event.PROBE_STALL)
      record(pathSnapshot())
-    }
+     stats.emit(Event.NET_FAIL)
+    }else stats.retry()
    },online={
     val now=elapsedRealtime()
     val restored=Live.state==Phase.LOST
@@ -192,8 +205,9 @@ class Ice:VpnService(){
      Live.info.value=Live.info.value.copy(start=now,ip="")
      state(Phase.ON,if(restored)"Защищённое соединение восстановлено" else null)
      record(if(restored)Event.RESTORED else Event.ON)
+     stats.online(true,false)
      address=scope.launch(Dispatchers.IO){lookupAddress(now)}
-    }
+    }else stats.online(false,false)
     val b=withContext(Dispatchers.IO){runCatching{t.counters()}.getOrNull()}
     if(b!=null){
      val sec=(now-stamp).coerceAtLeast(1)/1000.0
@@ -206,7 +220,8 @@ class Ice:VpnService(){
    })
   }finally{
    address?.cancel()
-   withContext(NonCancellable+Dispatchers.IO){t.close()}
+   try{withContext(NonCancellable+Dispatchers.IO){t.close()}}
+   finally{stats.emit(Event.NET_END);stats.close()}
   }
  }
  private fun activeVpn():android.net.Network?{
