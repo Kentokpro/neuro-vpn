@@ -118,13 +118,27 @@ class Ice:VpnService(){
   var lastRescue:Long?=null
   var stalled=false
   val cm=getSystemService(ConnectivityManager::class.java)
-  val stats=NetworkJournal(applicationContext,cm)
+  val trace=Trace(applicationContext,routes.mode)
+  val stats=NetworkJournal(applicationContext,cm,trace)
+  val latencyWindow=LatencyWindow()
+  var checkId=0L
+  var bound:android.net.Network?=null
+  var held=false
+  var profile=0
+  var opened=0L
+  suspend fun traffic():Traffic?{
+   if(profile==0)return null
+   val data=withContext(Dispatchers.IO){runCatching{t.counters()}.getOrNull()}?:return null
+   trace.log(7,checkId,profile,detail1=data.first,detail2=data.second)
+   trace.log(8,checkId,profile,detail1=data.handshake,detail2=opened)
+   return data
+  }
   try{
    stats.start()
    superviseLink(routes.split,prepare={
     val checked=try{
      withContext(Dispatchers.IO){t.open(false,measuring=true)}
-     preflight()
+     preflight(trace)
     }catch(e:CancellationException){throw e}
     catch(e:Exception){record(Event.SAMPLE_LINK,e);Preflight(false)}
     currentCoroutineContext().ensureActive()
@@ -132,13 +146,35 @@ class Ice:VpnService(){
     record(if(saved)Event.SAMPLE_OK else Event.SAMPLE_SKIP)
     if(!saved)stats.emit(Event.NET_SAMPLE)
     checked.healthy
+   },facts={stats.facts()},retryPause={wait->
+    if(held)traffic()
+    stats.nextCheck(wait)
+   },pause={ms->
+    if(ms==1500L && Live.up)stats.nextCheck(ms) else delay(ms)
+   },action={action->
+    held=action!=Recovery.Action.GUARD
+    trace.log(6,checkId,profile,when(action){
+     Recovery.Action.HOLD->3
+     Recovery.Action.WAKE->4
+     Recovery.Action.GUARD->5
+    },detail1=opened)
    },block={
+    val at=elapsedRealtime()
     withContext(Dispatchers.IO){t.block()}
+    trace.log(6,checkId,profile,1,elapsedRealtime()-at,opened)
+    profile=0
+    bound=null
    },open={split->
     stalled=false
     stats.reset()
     stage=if(split)Event.SPLIT else Event.FULL
-    withContext(Dispatchers.IO){t.open(split)}
+    val at=elapsedRealtime()
+    val isolated=routes.split && !split
+    withContext(Dispatchers.IO){t.open(split,measuring=isolated)}
+    profile=if(isolated)3 else if(split)2 else 1
+    bound=null
+    opened=traceId()
+    trace.log(6,opened,profile,2,elapsedRealtime()-at)
     last=0L to 0L
     stamp=elapsedRealtime()
    },probe={
@@ -147,6 +183,10 @@ class Ice:VpnService(){
      cm.activeNetwork?.let{cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}==true
     },{delay(it)})
     stage=if(stage==Event.SPLIT || stage==Event.SPLIT_PROBE)Event.SPLIT_PROBE else Event.PROBE
+    checkId=traceId()
+    val audit=PacketAudit(trace,profile,checkId)
+    val recovering=Live.state==Phase.LOST && profile!=2
+    val deadline=if(recovering)latencyWindow.budget(stats.mobile()) else 1500
     val sends=stats.beginProbe()
     val begin=elapsedRealtime()
     val net=cm.activeNetwork
@@ -154,34 +194,43 @@ class Ice:VpnService(){
     fun currentVpn():Boolean{
      val current=cm.activeNetwork
      observed.set(current)
-     return net!=null && net==current &&
+     return net!=null && (bound==null || bound==net) && net==current &&
       cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true
     }
     stalled=false
     var rescued=false
+    var outcome=3
     val ok=try{net!=null && run{
      suspend fun udp(budget:Int,round:ProbeRound?=null):Boolean{
       val attempt=currentCoroutineContext()
       return scope.readAsync{
-       currentVpn() && tunnelCheck(net,budget,round){attempt.ensureActive();sends.incrementAndGet()}
+       currentVpn() && tunnelCheck(net,budget,round,audit){attempt.ensureActive();sends.incrementAndGet()}
       }
      }
      val fullOnline=Live.up && !routes.split
      // A busy UI must not delay the backup probes.
      withContext(Dispatchers.Default){
-      verifyStartup(firstFull,::currentVpn,{record(Event.BOOT_RETRY)}){
-       val round=ProbeRound(::elapsedRealtime)
+      verifyStartup(firstFull && !recovering,::currentVpn,{record(Event.BOOT_RETRY)}){
+       val round=ProbeRound(deadline,::elapsedRealtime)
        verifyPath(fullOnline=fullOnline,current=::currentVpn,rescued={rescued=true},
-        primary={probeLink(rescued={rescued=true}){udp(1500,round)}},
-        fallback={scope.readAsync{currentVpn() && round.reply(tunnelHttps(net))}},
+        primary={probeLink(rescued={rescued=true}){udp(deadline,round)}},
+        fallback={scope.readAsync{currentVpn() && checkedHttps(net,round,audit)}},
         confirm={udp(450)},round=round)
       }
      }
-    }
+    }.also{outcome=if(it)1 else 2}
     }catch(e:java.net.SocketTimeoutException){
+     outcome=4
      stalled=!firstFull && elapsedRealtime()-begin>2400
      throw e
-    }finally{stats.finishProbe(net,observed.get())}
+    }finally{
+     stats.finishProbe(net,observed.get(),checkId)
+     trace.log(4,checkId,profile,outcome,elapsedRealtime()-begin,opened,deadline.toLong())
+    }
+    if(ok){
+     bound=net
+     if(!stats.facts().slept && !firstFull)latencyWindow.note(elapsedRealtime()-begin)
+    }
     if(ok && rescued && (lastRescue?.let{begin-it>=60000}?:true)){
      lastRescue=begin
      record(Event.PROBE_RESCUED)
@@ -192,7 +241,7 @@ class Ice:VpnService(){
    },lost={_,error->
     address?.cancel()
     if(Live.state!=Phase.LOST){
-     state(Phase.LOST,"Интернет заблокирован. Восстанавливаем VPN")
+     state(Phase.LOST,if(held && profile==1)"Нет ответа. Проверяем защищённый туннель" else "Интернет заблокирован. Восстанавливаем VPN")
      record(stage,error)
      if(stalled)record(Event.PROBE_STALL)
      record(pathSnapshot())
@@ -205,23 +254,24 @@ class Ice:VpnService(){
      Live.info.value=Live.info.value.copy(start=now,ip="")
      state(Phase.ON,if(restored)"Защищённое соединение восстановлено" else null)
      record(if(restored)Event.RESTORED else Event.ON)
+     trace.log(9,checkId,profile,if(restored)2 else 1,detail1=opened)
      stats.online(true,false)
      address=scope.launch(Dispatchers.IO){lookupAddress(now)}
     }else stats.online(false,false)
-    val b=withContext(Dispatchers.IO){runCatching{t.counters()}.getOrNull()}
+    val b=traffic()
     if(b!=null){
      val sec=(now-stamp).coerceAtLeast(1)/1000.0
      val r=(b.first-last.first).coerceAtLeast(0)
      val w=(b.second-last.second).coerceAtLeast(0)
      Live.info.update{old->old.copy(rx=old.rx+r,tx=old.tx+w,down=r*8/sec/1e6,out=w*8/sec/1e6,ms=latency)}
-     last=b;stamp=now
+     last=b.first to b.second;stamp=now
     }
     runCatching{nm.notify(1,notification())}
    })
   }finally{
    address?.cancel()
    try{withContext(NonCancellable+Dispatchers.IO){t.close()}}
-   finally{stats.emit(Event.NET_END);stats.close()}
+   finally{stats.emit(Event.NET_END);stats.close();trace.log(9,checkId,profile,3,detail1=opened);trace.close()}
   }
  }
  private fun activeVpn():android.net.Network?{
@@ -243,7 +293,17 @@ class Ice:VpnService(){
   }catch(e:CancellationException){throw e}
   catch(_:Exception){}
  }
- private suspend fun preflight():Preflight{
+ private fun checkedHttps(net:android.net.Network,round:ProbeRound,audit:PacketAudit):Boolean{
+  val start=elapsedRealtime()
+  var result=5
+  try{
+   val received=tunnelHttps(net)
+   val fresh=round.reply(received)
+   result=if(fresh)1 else if(received)2 else 3
+   return fresh
+  }finally{audit.trace.log(3,audit.checkId,audit.stage,result,elapsedRealtime()-start)}
+ }
+ private suspend fun preflight(trace:Trace):Preflight{
   var bound:android.net.Network?=null
   var initial=true
   val phase=java.util.concurrent.atomic.AtomicReference(Event.SAMPLE_LINK)
@@ -261,9 +321,10 @@ class Ice:VpnService(){
    verifyStartup(fresh,::current,{record(Event.BOOT_RETRY)}){
     val attempt=currentCoroutineContext()
     val round=ProbeRound(::elapsedRealtime)
+    val audit=PacketAudit(trace,4,traceId())
     verifyPath(false,::current,{},
-     primary={scope.readAsync{tunnelCheck(net,1500,round){attempt.ensureActive()}}},
-     fallback={scope.readAsync{current() && round.reply(tunnelHttps(net))}},confirm={false},round=round)
+     primary={scope.readAsync{tunnelCheck(net,1500,round,audit){attempt.ensureActive()}}},
+     fallback={scope.readAsync{current() && checkedHttps(net,round,audit)}},confirm={false},round=round)
    }
   },transfer={
    val net=checkNotNull(bound)

@@ -15,6 +15,15 @@ class Health(unittest.TestCase):
                        b"NVA1"+bytes(16),b"NVQ2"+bytes(16)):
             self.assertIsNone(api.health_reply(packet))
 
+    def test_v2_binary_contract(self):
+        for number in (1,258,api.LONG_MAX):
+            data=number.to_bytes(8,"big")+os.urandom(16)
+            self.assertEqual(api.health_reply(b"NVQ2"+data),b"NVA2"+data)
+            for bad in (b"NVQ1"+data,b"NVA2"+data,b"NVQ2"+data[:-1],b"NVQ2"+data+b"x"):
+                self.assertIsNone(api.health_reply(bad))
+        for bad in (0,2**63,2**64-1):
+            self.assertIsNone(api.health_reply(b"NVQ2"+bad.to_bytes(8,"big")+bytes(16)))
+
 class Ports(unittest.TestCase):
     def test_valid(self):
         env=dict(ICE_WG_PORT="1024",ICE_API_PORT="65535")
@@ -89,6 +98,107 @@ class Events(unittest.TestCase):
         api.prune(100000+api.RETENTION)
         with closing(api.events_db()) as c:
             self.assertEqual(list(c.execute("SELECT * FROM gateway")),[])
+
+    def trace(self):
+        return [self.now,18,1,16,api.LONG_MAX,32,32,86400000,api.LONG_MAX,api.LONG_MAX]
+
+    def rows(self,table):
+        with closing(api.events_db()) as c:
+            return list(c.execute("SELECT * FROM "+table))
+
+    def test_trace_batch_replay_and_retention(self):
+        batch=[self.trace() for _ in range(64)]
+        for i,row in enumerate(batch):row[-1]=i
+        for _ in range(2):
+            self.assertTrue(api.receive_traces("client",dict(rows=batch)))
+        self.assertEqual(sorted(self.rows("traces")),[(1,*row) for row in batch])
+        api.prune(self.now+api.RETENTION)
+        self.assertEqual(self.rows("traces"),[])
+        api.receive_traces("client",dict(rows=[[self.now-api.RETENTION,*batch[0][1:]]]))
+        self.assertEqual(self.rows("traces"),[])
+
+    def test_trace_auth_and_shape(self):
+        good=self.trace()
+        for bad in ([],[good]*65,[good[:-1]],[good+[0]],["data"],True):
+            self.assertRaises(ValueError,api.receive_traces,"client",dict(rows=bad))
+        self.assertRaises(ValueError,api.receive_traces,"client",dict(rows=[good],extra=0))
+        for i,cap in enumerate(api.TRACE_LIMITS):
+            for bad in (-1,cap+1,False,"text",None,0.0,{}):
+                row=self.trace()
+                row[i]=bad
+                self.assertRaises(ValueError,api.receive_traces,"client",dict(rows=[good,row]))
+        for i,v in ((1,17),(3,0)):
+            row=self.trace()
+            row[i]=v
+            self.assertRaises(ValueError,api.receive_traces,"client",dict(rows=[row]))
+        self.assertRaises(ValueError,api.receive_traces,"wrong",dict(rows=[good]))
+        with closing(api.db()) as c, c:
+            c.execute("UPDATE devices SET disabled=1")
+        self.assertRaises(ValueError,api.receive_traces,"client",dict(rows=[good]))
+        self.assertEqual(self.rows("traces"),[])
+
+    def test_trace_http_envelope(self):
+        from email.message import Message
+        from unittest.mock import Mock
+        raw=api.json.dumps(dict(rows=[self.trace()])).encode()
+        def send(sizes,chunked=False):
+            req=Mock(path="/traces",rfile=io.BytesIO(raw))
+            req.headers=Message()
+            req.headers["Authorization"]="client"
+            for n in sizes:req.headers["Content-Length"]=str(n)
+            if chunked:req.headers["Transfer-Encoding"]="chunked"
+            with patch("control.time.sleep"):api.API.do_POST(req)
+            return req.output
+        for sizes in ([],[0],[len(raw)+1],[16385],[len(raw)]*2):
+            send(sizes).assert_called_once_with(b"{}",403)
+        send([len(raw)],True).assert_called_once_with(b"{}",403)
+        with patch.object(api,"DETAIL_BUDGET",0):
+            send([len(raw)]).assert_called_once_with(b"{}",503)
+        self.assertEqual(self.rows("traces"),[])
+        send([len(raw)]).assert_called_once_with(b"ok",typ="text/plain")
+        self.assertEqual(len(self.rows("traces")),1)
+
+    def test_probe_timing_and_send_failure(self):
+        from unittest.mock import Mock
+        addr=("10.77.0.2",0)
+        data=(1234).to_bytes(8,"big")+os.urandom(16)
+        sock=Mock()
+        sock.recvfrom.side_effect=[(b"NVQ2"+data,addr)]*2
+        sock.sendto.side_effect=[28,OSError()]
+        with patch("control.time.sleep"),patch("control.time.time_ns",return_value=self.now*1000000), \
+             patch("control.time.monotonic_ns",side_effect=[0,12500,30000,35500]):
+            self.assertRaises(StopIteration,api.health_loop,sock)
+        sock.sendto.assert_called_with(b"NVA2"+data,addr)
+        self.assertEqual(self.rows("probes"),[])
+        api.flush_health()
+        self.assertEqual(sorted(self.rows("probes")),[(2,self.now,1234,5,0),(2,self.now,1234,12,1)])
+        self.assertEqual(self.rows("gateway"),[(2,self.now//10000*10000,2,1)])
+        api.prune(int(time.time()*1000)+api.RETENTION)
+        for t in ("probes","gateway","gateway_stats"):self.assertEqual(self.rows(t),[])
+
+    def test_observer_backpressure(self):
+        with patch.object(api,"MAX_PACKETS",1):
+            api.count_health("10.77.0.2",True,1,self.now)
+            api.count_health("10.77.0.2",True,2,self.now)
+        api.flush_health()
+        self.assertEqual(len(self.rows("probes")),1)
+        self.assertEqual(self.rows("gateway_stats")[0][-1],1)
+        self.assertEqual(self.rows("gateway")[0][-2:],(2,2))
+        with patch.object(api,"DETAIL_BUDGET",0):
+            api.count_health("10.77.0.2",False,3,self.now)
+            api.flush_health()
+            rec=self.network()
+            rec[1]="NET_PROBE"
+            api.receive("client",dict(events=[rec,self.network()]))
+        self.assertEqual(self.rows("gateway")[0][-2:],(3,2))
+        self.assertEqual(len(self.rows("probes")),1)
+        self.assertEqual([x[2] for x in self.rows("networks")],["NET_FAIL"])
+
+    def test_counter_deltas(self):
+        baseline=(0,12,25,100,30)
+        self.assertEqual(api.changes(baseline,(10000,13,28,200,95)),(10000,1,3,350))
+        self.assertEqual(api.changes(baseline,(9000,None,1,80,40)),(9000,None,None,None))
+        self.assertEqual(api.changes(None,baseline),(0,None,None,None))
 
     def test_sample_auth_and_binding(self):
         token="a"*43

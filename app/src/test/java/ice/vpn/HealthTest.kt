@@ -114,7 +114,7 @@ class HealthTest {
      },{partial,e->
       assertEquals(mode!=0,partial)
       assertTrue(e is SocketTimeoutException)
-      assertEquals("block",events.last())
+      assertEquals(if(mode==0)"online" else "block",events.last())
       events+="lost"
       outage=false
       recovered=true
@@ -126,7 +126,8 @@ class HealthTest {
     }
    }}catch(_:End){}
    val open=if(mode==0)listOf("full") else listOf("full","split")
-   assertEquals(listOf("block")+open+listOf("online","block","lost")+open+"online",events)
+   val restore=if(mode==0)listOf("lost") else listOf("block","lost")+open
+   assertEquals(listOf("block")+open+"online"+restore+"online",events)
   }
  }
 }

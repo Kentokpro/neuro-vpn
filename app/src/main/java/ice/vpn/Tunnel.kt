@@ -10,6 +10,7 @@ import com.wireguard.config.Config
 internal fun allowedDestinations(measuring:Boolean)=
  if(measuring)"10.77.0.1/32" else "0.0.0.0/0, ::/0"
 
+internal data class Traffic(val first:Long,val second:Long,val handshake:Long)
 internal class Tunnel(private val service:VpnService,private val routes:Routes) {
  private var handle=-1
  private var guard:ParcelFileDescriptor?=null
@@ -58,10 +59,10 @@ internal class Tunnel(private val service:VpnService,private val routes:Routes) 
   val v6=native("wgGetSocketV6",handle) as Int
   if(v6>=0)check(service.protect(v6))
  }
- fun counters():Pair<Long,Long>{
-  val data=native("wgGetConfig",handle) as? String ?: return 0L to 0L
+ fun counters():Traffic{
+  val data=native("wgGetConfig",handle) as? String ?: return Traffic(0,0,0)
   fun value(k:String)=data.lineSequence().firstOrNull{it.startsWith("$k=")}?.substringAfter("=")?.toLongOrNull()?:0L
-  return value("rx_bytes") to value("tx_bytes")
+  return Traffic(value("rx_bytes"),value("tx_bytes"),value("last_handshake_time_sec"))
  }
  fun close(){
   val old=handle

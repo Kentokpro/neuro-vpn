@@ -45,8 +45,8 @@ class SessionTest {
  @Test fun lostSplitBlocksBeforeNotification(){
   assertEquals(listOf("guard","full","split","online","guard","lost","full","split","online"),simulate("loss"))
  }
- @Test fun fullLossBlocksAndRecovers(){
-  assertEquals(listOf("guard","full","online","guard","lost","full","online"),simulate("loss",false))
+ @Test fun fullTimeoutKeepsCapturedRoutesAndRecovers(){
+  assertEquals(listOf("guard","full","online","lost","online"),simulate("loss",false))
  }
  @Test fun slowNetworkPublicationRecoversWithoutLoop(){
   var ready=false
@@ -216,7 +216,7 @@ class ProbeTest {
      },{partial,e->
       assertEquals(split,partial)
       assertTrue(e is SocketTimeoutException)
-      assertEquals("guard",steps.last())
+      assertEquals(if(split)"guard" else "online",steps.last())
       steps+="lost"
       cycle++
      },{
@@ -227,7 +227,8 @@ class ProbeTest {
     }
    }}catch(_:Done){}
    val start=if(split)listOf("guard","full","split") else listOf("guard","full")
-   assertEquals(start+listOf("online","online","guard","lost")+start.drop(1)+"online",steps)
+   val recovery=if(split)listOf("guard","lost","full","split") else listOf("lost")
+   assertEquals(start+listOf("online","online")+recovery+"online",steps)
   }
  }
 }
@@ -372,7 +373,7 @@ class RecoveryTest {
        true
       }
      },{partial,error->
-      assertEquals("guard",state)
+      assertEquals(if(split)"guard" else "verified",state)
       assertEquals(split,partial)
       assertTrue(error is SocketTimeoutException)
       online=false
@@ -385,7 +386,7 @@ class RecoveryTest {
     }
    }catch(_:End){}
    assertEquals(100,losses)
-   assertEquals(101,guards)
+   assertEquals(if(split)101 else 1,guards)
    assertEquals(if(split)0 else 100,confirmations)
   }
  }

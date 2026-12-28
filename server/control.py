@@ -36,7 +36,7 @@ def activate(key,code,auth):
 
 # Separate store: no request bodies, tokens, addresses or exception messages.
 EVENTS=set("APP THEME MODE SELECTION EMPTY START STOP GUARD FULL SPLIT PROBE SPLIT_PROBE ON RESTORED REVOKED ERROR OFF SPEED PATH_NONE PATH_UNVERIFIED PATH_VALIDATED PATH_UNKNOWN SPEED_BUSY PROBE_RESCUED SAMPLE_OK SAMPLE_SKIP BOOT_RETRY SAMPLE_LINK SAMPLE_DOWN SAMPLE_UP SAMPLE_CHECK SAMPLE_BUDGET PROBE_STALL".split())
-NETWORK_EVENTS=set("NET_EDGE NET_ON NET_FAIL NET_RETRY NET_TICK NET_RESCUE NET_SAMPLE NET_END".split())
+NETWORK_EVENTS=set("NET_EDGE NET_ON NET_FAIL NET_RETRY NET_TICK NET_RESCUE NET_SAMPLE NET_END NET_PROBE".split())
 NET_LIMITS=(5,5,5,3,4,1,1023,15,86400000,86400000,86400000,86400000,3,255,4)
 PROBLEMS=set("NONE EMPTY TIMEOUT TLS CONNECT IO PERMISSION STATE INPUT NATIVE OTHER".split())
 RETENTION=30*86400000
@@ -58,40 +58,125 @@ def events_db():
         device INTEGER, bucket INTEGER, received INTEGER, replied INTEGER,
         PRIMARY KEY(device,bucket)) WITHOUT ROWID""")
     c.execute("CREATE INDEX IF NOT EXISTS gateway_time ON gateway(bucket)")
+    c.execute("CREATE INDEX IF NOT EXISTS networks_time ON networks(stamp)")
+    # Repeated packets are distinct observations. Phone upload retries,
+    # by contrast, must be idempotent even with several events in one ms.
+    c.execute("""CREATE TABLE IF NOT EXISTS probes(
+        device INTEGER, stamp INTEGER, request_id INTEGER, send_us INTEGER, replied INTEGER)""")
+    c.execute("CREATE INDEX IF NOT EXISTS probes_time ON probes(stamp)")
+    c.execute("""CREATE TABLE IF NOT EXISTS traces(
+        device INTEGER, stamp INTEGER, version INTEGER, mode INTEGER, kind INTEGER,
+        request_id INTEGER, stage INTEGER, result INTEGER, duration INTEGER, detail1 INTEGER, detail2 INTEGER,
+        PRIMARY KEY(stamp,device,request_id,kind,stage,result,version,mode,duration,detail1,detail2)) WITHOUT ROWID""")
+    c.execute("""CREATE TABLE IF NOT EXISTS gateway_stats(
+        stamp INTEGER PRIMARY KEY, span_ms INTEGER, rx_errors INTEGER, tx_dropped INTEGER,
+        cpu_permille INTEGER, omitted INTEGER)""")
     return c
+
+# Leave space for the VPN, compact fallback logs and unrelated services.
+# Count used SQLite pages, since secure_delete leaves reusable pages behind.
+DETAIL_BUDGET=4*1024**3
+DISK_RESERVE=2*1024**3
+
+def room(c):
+    try:
+        disk=os.statvfs(".")
+        if disk.f_bavail*disk.f_frsize<DISK_RESERVE:return False
+    except OSError:
+        return False
+    size=c.execute("PRAGMA page_size").fetchone()[0]
+    pages=c.execute("PRAGMA page_count").fetchone()[0]
+    free=c.execute("PRAGMA freelist_count").fetchone()[0]
+    return (pages-free)*size<DETAIL_BUDGET
 
 def prune(now):
     with closing(events_db()) as c, c:
         c.execute("DELETE FROM events WHERE stamp<=?",(now-RETENTION,))
         c.execute("DELETE FROM networks WHERE stamp<=?",(now-RETENTION,))
         c.execute("DELETE FROM gateway WHERE bucket<=?",(now-RETENTION,))
+        c.execute("DELETE FROM probes WHERE stamp<=?",(now-RETENTION,))
+        c.execute("DELETE FROM traces WHERE stamp<=?",(now-RETENTION,))
+        c.execute("DELETE FROM gateway_stats WHERE stamp<=?",(now-RETENTION,))
 
-# Aggregate valid requests received on wg0. The private peer suffix maps
-# to the device row. No addresses, nonces or per-packet records are saved.
+# The private wg0 peer suffix maps to the device row. Keep only the random
+# correlation number, never a nonce, address, payload or exception.
 _guard=threading.Lock()
 _counts={}
+_packets=[]
+_omitted=0
+MAX_PACKETS=2048
+_previous=None
+_active_until=0
 
-def count_health(address,replied):
+def count_health(address,replied,request_id=0,stamp=None,send_us=0):
+    global _omitted
     prefix,_,suffix=address.rpartition(".")
     if prefix!="10.77.0" or not suffix.isdecimal() or not 2<=int(suffix)<=254:return
-    key=(int(suffix),int(time.time())//10*10000)
+    if stamp is None:stamp=int(time.time()*1000)
+    device=int(suffix)
+    key=(device,stamp//10000*10000)
     with _guard:
-        if len(_counts)>=2048 and key not in _counts:return
+        if len(_counts)>=2048 and key not in _counts:
+            _omitted+=1
+            return
         pair=_counts.setdefault(key,[0,0])
         pair[0]+=1
         pair[1]+=int(replied)
+        if request_id:
+            if len(_packets)<MAX_PACKETS:
+                _packets.append((device,stamp,request_id,send_us,int(replied)))
+            else:
+                _omitted+=1
+
+def counters():
+    def wg(name):
+        try:return int(Path("/sys/class/net/wg0/statistics",name).read_text())
+        except (OSError,ValueError):return None
+    try:
+        with open("/proc/stat") as f:cpu=list(map(int,f.readline().split()[1:9]))
+        total,idle=sum(cpu),cpu[3]+cpu[4]
+    except (OSError,ValueError,IndexError):
+        total=idle=None
+    return (time.monotonic_ns()//1000000,wg("rx_errors"),wg("tx_dropped"),total,idle)
+
+def changes(prev,now):
+    if prev is None:return (0,None,None,None)
+    def delta(i):
+        if prev[i] is not None and now[i] is not None and now[i]>=prev[i]:
+            return now[i]-prev[i]
+    total,idle=delta(3),delta(4)
+    cpu=round(1000*(total-idle)/total) if total and idle is not None and idle<=total else None
+    return (delta(0),delta(1),delta(2),cpu)
 
 def flush_health():
-    global _counts
+    global _counts,_packets,_omitted,_previous,_active_until
     with _guard:
         batch,_counts=_counts,{}
-    if not batch:return
-    # Lossy by design on database errors. Never hold the UDP thread on I/O.
-    with closing(events_db()) as c, c:
-        c.executemany("""INSERT INTO gateway VALUES(?,?,?,?)
-            ON CONFLICT(device,bucket) DO UPDATE SET
-            received=received+excluded.received, replied=replied+excluded.replied""",
-            ((n,t,a,b) for (n,t),(a,b) in batch.items()))
+        packets,_packets=_packets,[]
+        omitted,_omitted=_omitted,0
+    # The single housekeeping thread samples the host even across a
+    # temporary blackout. Never run filesystem or database I/O on wg0.
+    sample=counters()
+    diff=changes(_previous,sample)
+    _previous=sample
+    if batch:_active_until=sample[0]+300000
+    if not batch and not omitted and sample[0]>=_active_until:return
+    stamp=int(time.time()*1000)
+    try:
+        with closing(events_db()) as c, c:
+            c.executemany("""INSERT INTO gateway VALUES(?,?,?,?)
+                ON CONFLICT(device,bucket) DO UPDATE SET
+                received=received+excluded.received, replied=replied+excluded.replied""",
+                ((n,t,a,b) for (n,t),(a,b) in batch.items()))
+            if packets:
+                if room(c):c.executemany("INSERT INTO probes VALUES(?,?,?,?,?)",packets)
+                else:omitted+=len(packets)
+            c.execute("INSERT OR REPLACE INTO gateway_stats VALUES(?,?,?,?,?,?)",(stamp,*diff,omitted))
+    except sqlite3.Error:
+        # Keep counting after a storage fault. Surface missing observations
+        # on the next successful write instead of implying a network loss.
+        with _guard:_omitted+=omitted+sum(a for a,b in batch.values())
+        raise
 
 def housekeeping():
     tick=0
@@ -103,6 +188,29 @@ def housekeeping():
             except sqlite3.Error: pass
         tick=(tick+1)%6
         time.sleep(10)
+
+LONG_MAX=2**63-1
+TRACE_LIMITS=(LONG_MAX,LONG_MAX,2,16,LONG_MAX,32,32,86400000,LONG_MAX,LONG_MAX)
+
+def receive_traces(auth,body):
+    with closing(db()) as c:
+        row=c.execute("SELECT id FROM devices WHERE auth=? AND disabled=0 AND pub IS NOT NULL",(digest(auth),)).fetchone()
+    if not row or type(body)!=dict or set(body)!={"rows"}:raise ValueError()
+    items=body["rows"]
+    if type(items)!=list or not 1<=len(items)<=64:raise ValueError()
+    now=int(time.time()*1000)
+    batch=[]
+    for item in items:
+        if type(item)!=list or len(item)!=len(TRACE_LIMITS):raise ValueError()
+        if any(type(x)!=int or not 0<=x<=cap for x,cap in zip(item,TRACE_LIMITS)):raise ValueError()
+        if item[1]<18 or item[3]==0:raise ValueError()
+        if now-RETENTION<item[0]<=now+60000:batch.append((row[0],*item))
+    if not batch:return True
+    with closing(events_db()) as c, c:
+        c.execute("BEGIN IMMEDIATE")
+        if not room(c):return False
+        c.executemany("INSERT OR IGNORE INTO traces VALUES(?,?,?,?,?,?,?,?,?,?,?)",batch)
+    return True
 
 def receive(auth,body):
     with closing(db()) as c:
@@ -133,6 +241,7 @@ def receive(auth,body):
         batch.append((row[0],min(now,stamp),event,problem,version,sdk,mode,theme))
     with closing(events_db()) as c, c:
         c.executemany("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?,?)",batch)
+        if networks and not room(c):networks=[v for v in networks if v[2]!="NET_PROBE"]
         c.executemany("INSERT OR IGNORE INTO networks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",networks)
 
 # Streaming relay, fixed destination and sizes, no user-controlled URL,
@@ -213,6 +322,18 @@ class API(BaseHTTPRequestHandler):
         if self.path=="/measure/up":return self.sample(True,True)
         if self.path=="/sample/up":return self.sample(True)
         try:
+            if self.path=="/traces":
+                self.close_connection=True
+                sizes=self.headers.get_all("Content-Length",[])
+                auth=self.headers.get_all("Authorization",[])
+                if (len(sizes)!=1 or len(auth)!=1 or self.headers.get("Transfer-Encoding") is not None
+                        or not sizes[0].isascii() or not sizes[0].isdecimal() or not 0<int(sizes[0])<=16384):
+                    raise ValueError()
+                size=int(sizes[0])
+                raw=self.rfile.read(size)
+                if len(raw)!=size:raise ValueError()
+                if not receive_traces(auth[0],json.loads(raw)):return self.output(b"{}",503)
+                return self.output(b"ok",typ="text/plain")
             if self.path=="/events":
                 size=int(self.headers["Content-Length"])
                 if not 0<size<=4096: raise ValueError()
@@ -302,16 +423,23 @@ def health_reply(packet):
     # never reflects arbitrary payloads, and cannot be mistaken for a request.
     if len(packet)==20 and packet.startswith(b"NVQ1"):
         return b"NVA1"+packet[4:]
+    if len(packet)==28 and packet.startswith(b"NVQ2") and 0<int.from_bytes(packet[4:12],"big")<=LONG_MAX:
+        return b"NVA2"+packet[4:]
 
 def health_loop(sock):
     while True:
         try:
-            packet,peer=sock.recvfrom(21)
+            packet,peer=sock.recvfrom(29)
+            begin=time.monotonic_ns()
+            stamp=time.time_ns()//1000000
             response=health_reply(packet)
             if response is not None:
                 replied=False
                 try: replied=sock.sendto(response,peer)==len(response)
-                finally: count_health(peer[0],replied)
+                finally:
+                    send_us=(time.monotonic_ns()-begin)//1000
+                    request_id=int.from_bytes(packet[4:12],"big") if len(packet)==28 else 0
+                    count_health(peer[0],replied,request_id,stamp,send_us)
         except OSError:
             time.sleep(.05)
 

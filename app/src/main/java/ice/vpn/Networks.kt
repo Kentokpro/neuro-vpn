@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.*
 import android.os.*
 import kotlin.math.max
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.channels.Channel
 
 // Only categorical data leaves the process. Network handles exist only as
 // in-memory keys for matching Android callbacks, never as journal fields.
@@ -88,7 +90,8 @@ internal data class NetRow(val view:LinkView,val flags:Int,val power:Int,val tim
 
 // Owned by a single VPN session. All network callbacks and emission run on
 // Main. This observer neither requests a network nor opens/binds any socket.
-internal class NetworkJournal(private val app:Context,private val cm:ConnectivityManager){
+internal class NetworkJournal(private val app:Context,private val cm:ConnectivityManager,private val trace:Trace?=null){
+ private val signal=Channel<Unit>(Channel.CONFLATED)
  private val handler=Handler(Looper.getMainLooper())
  private val links=Links<Network>()
  private var registered=false
@@ -120,6 +123,10 @@ internal class NetworkJournal(private val app:Context,private val cm:Connectivit
    val after=links.view()
    if(before!=after || previous!=links.flags){
     generation++
+    if(before.copy(level=after.level)!=after || ((previous xor links.flags) and 16.inv())!=0){
+     signal.trySend(Unit)
+    }
+    trace?.log(10,stage=after.best,result=after.level,detail1=packLinks(after),detail2=links.flags.toLong())
     val signalOnly=before.copy(level=after.level)==after && ((previous xor links.flags) and 16.inv())==0
     val now=SystemClock.elapsedRealtime()
     if(!queued && (!signalOnly || lastSignal?.let{now-it>=60000}!=false)){
@@ -168,6 +175,7 @@ internal class NetworkJournal(private val app:Context,private val cm:Connectivit
  fun start(){handler.post(register)}
  fun close(){
   closed=true
+  signal.close()
   handler.removeCallbacks(register)
   handler.removeCallbacks(changed)
   if(registered)runCatching{cm.unregisterNetworkCallback(observer)}
@@ -180,12 +188,26 @@ internal class NetworkJournal(private val app:Context,private val cm:Connectivit
   times=null
   vpn=0
  }
+ fun mobile()=links.view().let{it.best==MOBILE || it.best==0 && it.cell!=0 && it.wifi==0}
+ fun missing()=links.view().let{registered && !broken && it.observed==1 && it.wifi==0 && it.cell==0 && it.other==0}
+ suspend fun nextCheck(ms:Long){
+  // Signal loss/wake-up immediately, without requesting a network or
+  // depending on Android validation to ever return.
+  withTimeoutOrNull(ms){signal.receiveCatching()}
+ }
+ fun facts():PathFacts{
+  val slept=times?.let{it.begin.sleep(it.end)>=100L}?:false
+  val awake=times?.let{it.begin.span(it.end)-it.begin.sleep(it.end)}?:0
+  return PathFacts(vpn==4,missing(),slept,awake>=1500L && sent.get()>0)
+ }
+ private fun packLinks(v:LinkView):Long=
+  (v.wifi+v.cell*8+v.other*64+v.level*512+v.observed*4096).toLong()
  fun beginProbe():java.util.concurrent.atomic.AtomicInteger{
   reset()
   begin=tick()
   return sent
  }
- fun finishProbe(initial:Network?,current:Network?){
+ fun finishProbe(initial:Network?,current:Network?,id:Long){
   val end=tick()
   val start=begin?:return
   // Freeze callback state before the guard replaces the VPN interface.
@@ -193,6 +215,10 @@ internal class NetworkJournal(private val app:Context,private val cm:Connectivit
   times=ProbeTimes(lastEnd?:start,start,end)
   lastEnd=end
   vpn=when{initial==null->1;current==null->2;current!=initial->3;else->4}
+  val v=links.view()
+  val spans=times!!.values()
+  trace?.log(5,id,v.best,vpn,spans[0].toLong(),spans[1].toLong(),packLinks(v)+links.flags.toLong()*8192)
+  trace?.log(11,id,v.best,vpn,spans[2].toLong(),spans[3].toLong(),sent.get().toLong())
  }
  fun retry(){
   val now=SystemClock.elapsedRealtime()

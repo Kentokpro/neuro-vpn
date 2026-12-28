@@ -39,7 +39,9 @@ internal val pinned by lazy {
  SSLContext.getInstance("TLS").apply { init(null,tm.trustManagers,null) }.socketFactory
 }
 fun api(path:String,body:JSONObject?=null,auth:String?=null):ByteArray {
- val host=if(Live.up) "10.77.0.1" else BuildConfig.HOST
+ val phase=Live.state
+ if(path=="traces" || path=="events")check(phase==Phase.ON || phase.canEdit)
+ val host=if(phase==Phase.ON) "10.77.0.1" else BuildConfig.HOST
  val url=URL("https://$host:${BuildConfig.API_PORT}/$path")
  val c=url.openConnection() as HttpsURLConnection
  try {

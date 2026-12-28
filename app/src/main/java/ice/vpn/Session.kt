@@ -64,6 +64,8 @@ internal suspend fun <T> CoroutineScope.readAsync(read:()->T):T{
 // socket before the deadline but its coroutine may resume after a timeout.
 // Publish from the reader itself, never from a delayed UI continuation.
 internal class ProbeRound(private val clock:()->Long){
+ private var limit=1500L
+ constructor(budget:Int,clock:()->Long):this(clock){limit=budget.toLong()}
  private val start=java.util.concurrent.atomic.AtomicLong(-1)
  private val accepted=java.util.concurrent.atomic.AtomicBoolean(false)
  fun begin(now:Long){start.compareAndSet(-1,now)}
@@ -71,7 +73,7 @@ internal class ProbeRound(private val clock:()->Long){
   if(!ok)return false
   val t=clock()
   val since=start.get()
-  if(since<0 || t-since !in 0L until 1500L)return false
+  if(since<0 || t-since !in 0L until limit)return false
   accepted.set(true)
   return true
  }
@@ -172,12 +174,71 @@ internal suspend fun awaitFullNetwork(visible:()->Boolean, wait:suspend (Long)->
  }
 }
 
+// A fresh round on the very same full VPN is safe: there are no
+// excluded UIDs. An active split interface must always be replaced first.
+internal data class PathFacts(val sameVpn:Boolean=true,val absent:Boolean=false,val slept:Boolean=false,val hadWindow:Boolean=true)
+
+internal class Recovery{
+ private var strikes=0
+ private var rebuilds=0
+ private var rechecked=false
+ private var interrupted=0
+ private var absentRounds=0
+ fun clear(){strikes=0;rebuilds=0;rechecked=false;interrupted=0;absentRounds=0}
+ fun decide(partial:Boolean,ready:Boolean,connected:Boolean,error:Exception?,facts:PathFacts):Action{
+  if(partial || !ready || error !is java.io.IOException || !facts.sameVpn){
+   strikes=0
+   return Action.GUARD
+  }
+  if(facts.absent){
+   strikes=0
+   // The observer can go stale. Allow a fresh socket after 20 failed
+   // safety checks (~5 min), never on every offline poll.
+   if(++absentRounds<20)return Action.HOLD
+   absentRounds=0
+   return Action.GUARD
+  }
+  absentRounds=0
+  if(facts.slept && !facts.hadWindow){
+   if(connected && !rechecked){rechecked=true;return Action.WAKE}
+   if(++interrupted<3)return Action.HOLD
+  }
+  interrupted=0
+  // Old confirmed tunnel: one failure, then three fresh rounds before
+  // replacement. Give a replacement progressively longer to re-establish.
+  if(++strikes < (4 shl rebuilds))return Action.HOLD
+  rebuilds=minOf(3,rebuilds+1)
+  strikes=0
+  return Action.GUARD
+ }
+ enum class Action{GUARD,HOLD,WAKE}
+}
+
+// Only the already captured recovery path gets a wider adaptive deadline.
+// A healthy split link must not keep excluded UIDs online for longer.
+internal class LatencyWindow{
+ private var mean=0L
+ private var jitter=0L
+ fun note(ms:Long){
+  val v=ms.coerceIn(1,4000)
+  if(mean==0L){mean=v;return}
+  jitter=(3*jitter+kotlin.math.abs(v-mean))/4
+  mean=(7*mean+v)/8
+ }
+ fun budget(mobile:Boolean):Int=
+  (mean+4*jitter+1000L).coerceIn(if(mobile)2800L else 2100L,4000L).toInt()
+}
+
 internal suspend fun superviseLink(
  split:Boolean, block:suspend ()->Unit, open:suspend (Boolean)->Unit,
  probe:suspend ()->Boolean, lost:(Boolean,Exception?)->Unit, online:suspend ()->Unit,
- pause:suspend (Long)->Unit={delay(it)},
- prepare:(suspend ()->Boolean)?=null
+ pause:(suspend (Long)->Unit)?=null,
+ prepare:(suspend ()->Boolean)?=null,
+ facts:()->PathFacts={PathFacts()},
+ retryPause:(suspend (Long)->Unit)?=null,
+ action:(Recovery.Action)->Unit={}
 ){
+ suspend fun waitFor(ms:Long){if(pause==null)delay(ms) else pause(ms)}
  block()
  // The optional isolated stage is consumed once, even on failure. Only a
  // fresh gateway response permits a handover directly to the split profile.
@@ -192,6 +253,7 @@ internal suspend fun superviseLink(
  var partial=false
  var misses=0
  var connected=false
+ val recovery=Recovery()
  while(true){
   currentCoroutineContext().ensureActive()
   var failure:Exception?=null
@@ -201,14 +263,14 @@ internal suspend fun superviseLink(
     initialSplit=false
     open(partial)
     ready=true
-    pause(if(partial)350 else 200)
+    waitFor(if(partial)350 else 200)
    }
    if(!probe())false
    else if(split && !partial){
     partial=true
     open(true)
     // Let Android publish the new per-app network before its first check.
-    pause(350L + 250L*minOf(misses,4))
+    waitFor(350L + 250L*minOf(misses,4))
     probe()
    }else true
   }catch(e:CancellationException){throw e}
@@ -217,20 +279,35 @@ internal suspend fun superviseLink(
   currentCoroutineContext().ensureActive()
   if(success){
    misses=0
+   recovery.clear()
    connected=true
    online()
   }else{
-   misses++
    val wasPartial=partial
-   // On the very first split failure take over ALL routes before reporting loss.
-   if(connected || partial || !ready || misses%4==0){
+   val evidence=facts()
+   val next=recovery.decide(partial,ready,connected,failure,evidence)
+   if(next==Recovery.Action.GUARD){
     block()
     partial=false
     ready=false
    }
+   action(next)
+   if(next==Recovery.Action.WAKE)continue
    connected=false
+   misses=minOf(misses+1,1000)
    lost(wasPartial,failure)
+   // Avoid an interface churn loop on unsuccessful split handovers.
+   val retryDelay=when{
+    evidence.absent->15000L
+    evidence.slept && misses==1->50L
+    wasPartial && misses>1->minOf(8000L,misses*1000L)
+    misses==1->250L
+    misses>=10->3000L
+    else->1500L
+   }
+   if(retryPause==null)waitFor(retryDelay) else retryPause(retryDelay)
+   continue
   }
-  pause(1500)
+  waitFor(1500)
  }
 }
